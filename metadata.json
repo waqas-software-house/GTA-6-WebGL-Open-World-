@@ -1,0 +1,6 @@
+{
+  "name": "Vice Horizon 3D",
+  "description": "A Vice-inspired 3D open-world urban action sandbox powered by WebGL and Three.js.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
