@@ -1,5 +1,6 @@
 // Immersive 3D Spatial Web Audio API Synthesizer (100% procedural, zero external files)
-import { VehicleKind, WeatherType } from './types';
+import { VehicleKind, WeaponId, WeatherType } from './types';
+import { BulletImpactSurface } from './vfx';
 
 class SoundEngine {
   private ctx: AudioContext | null = null;
@@ -13,6 +14,9 @@ class SoundEngine {
   private surfSource: AudioBufferSourceNode | null = null;
   private surfGain: GainNode | null = null;
   private surfPanner: StereoPannerNode | null = null;
+  private sirenOsc: OscillatorNode | null = null;
+  private sirenGain: GainNode | null = null;
+  private sirenPhase = 0;
   private heliPulseTimer = 0;
   private noiseBuffer: AudioBuffer | null = null;
 
@@ -112,12 +116,10 @@ class SoundEngine {
       weather === 'storm' ? (interior ? 0.06 : 0.24) : weather === 'rain' ? (interior ? 0.03 : 0.14) : 0;
     this.rainGain.gain.setTargetAtTime(rainTarget, now, 0.35);
 
-    // Ocean is east (x > 95)
     const distToBeach = Math.max(0, 115 - playerX);
     const surfVol = interior ? 0.01 : Math.max(0, 0.24 * Math.exp(-distToBeach * 0.025));
     this.surfGain.gain.setTargetAtTime(surfVol, now, 0.25);
 
-    // Pan beach sound relative to camera facing (+X relative to camera right)
     const rightX = Math.cos(camYaw);
     this.surfPanner.pan.setTargetAtTime(Math.max(-0.9, Math.min(0.9, rightX * 0.85)), now, 0.1);
   }
@@ -263,6 +265,214 @@ class SoundEngine {
     noise.stop(now + 0.12);
   }
 
+  public playGunshot(weaponId: WeaponId, distance = 0, pan = 0): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    if (distance > 195) return;
+    const atten = Math.max(0.04, Math.exp(-distance * 0.016));
+    const now = this.ctx.currentTime;
+
+    const outNode: AudioNode = (() => {
+      if (Math.abs(pan) > 0.05 && this.ctx && this.masterGain) {
+        const panner = this.ctx.createStereoPanner();
+        panner.pan.setValueAtTime(THREE_CLAMP(pan, -0.95, 0.95), now);
+        panner.connect(this.masterGain);
+        return panner;
+      }
+      return this.masterGain!;
+    })();
+
+    const isSniper = weaponId === 'sniper';
+    const isShotgun = weaponId === 'shotgun';
+    const isRifle = weaponId === 'rifle';
+
+    // Low-end mechanical/muzzle punch
+    const osc = this.ctx.createOscillator();
+    const oscGain = this.ctx.createGain();
+    osc.type = isSniper || isShotgun ? 'sawtooth' : 'triangle';
+    const startF = isSniper ? 260 : isShotgun ? 165 : isRifle ? 290 : 340;
+    const endF = isSniper ? 38 : isShotgun ? 34 : 58;
+    const punchDur = isSniper ? 0.22 : isShotgun ? 0.19 : 0.11;
+    osc.frequency.setValueAtTime(startF, now);
+    osc.frequency.exponentialRampToValueAtTime(endF, now + punchDur);
+    oscGain.gain.setValueAtTime((isSniper ? 0.56 : isShotgun ? 0.52 : 0.36) * atten, now);
+    oscGain.gain.exponentialRampToValueAtTime(0.001, now + punchDur);
+    osc.connect(oscGain);
+    oscGain.connect(outNode);
+    osc.start(now);
+    osc.stop(now + punchDur + 0.02);
+
+    // Broadband crack & propellant tail
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = isShotgun ? 'lowpass' : 'bandpass';
+    filter.frequency.setValueAtTime(isSniper ? 1850 : isShotgun ? 1400 : isRifle ? 2100 : 1950, now);
+    filter.frequency.exponentialRampToValueAtTime(isSniper ? 360 : 480, now + (isSniper ? 0.38 : 0.18));
+    filter.Q.value = isShotgun ? 0.7 : 0.9;
+
+    const nGain = this.ctx.createGain();
+    const tailDur = isSniper ? 0.42 : isShotgun ? 0.28 : isRifle ? 0.16 : 0.14;
+    nGain.gain.setValueAtTime((isSniper ? 0.78 : isShotgun ? 0.74 : 0.52) * atten, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + tailDur);
+    noise.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(outNode);
+    noise.start(now);
+    noise.stop(now + tailDur + 0.02);
+  }
+
+  public playReload(weaponId: WeaponId): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const stepOffsets = weaponId === 'shotgun' ? [0.05, 0.26, 0.48, 0.74] : [0.06, 0.32, 0.62];
+    stepOffsets.forEach((offset, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(idx === stepOffsets.length - 1 ? 680 : 420 + idx * 90, now + offset);
+      osc.frequency.exponentialRampToValueAtTime(190, now + offset + 0.045);
+      gain.gain.setValueAtTime(0.11, now + offset);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.05);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now + offset);
+      osc.stop(now + offset + 0.06);
+    });
+  }
+
+  public playDryFire(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(920, now);
+    osc.frequency.exponentialRampToValueAtTime(280, now + 0.028);
+    gain.gain.setValueAtTime(0.09, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.03);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.035);
+  }
+
+  public playBulletImpact(surface: BulletImpactSurface, distance = 0): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    if (distance > 120) return;
+    const atten = Math.max(0.06, Math.exp(-distance * 0.035));
+    const now = this.ctx.currentTime;
+
+    if (surface === 'metal') {
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(1450 + Math.random() * 550, now);
+      osc.frequency.exponentialRampToValueAtTime(620, now + 0.1);
+      gain.gain.setValueAtTime(0.14 * atten, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.12);
+    } else {
+      const noise = this.ctx.createBufferSource();
+      noise.buffer = this.noiseBuffer;
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'bandpass';
+      f.frequency.setValueAtTime(surface === 'water' ? 1100 : surface === 'flesh' ? 420 : 880, now);
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.16 * atten, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+      noise.connect(f);
+      f.connect(gain);
+      gain.connect(this.masterGain);
+      noise.start(now);
+      noise.stop(now + 0.085);
+    }
+  }
+
+  public playExplosion(distance = 0, pan = 0): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    if (distance > 340) return;
+    const atten = Math.max(0.06, Math.exp(-distance * 0.0085));
+    const now = this.ctx.currentTime;
+
+    const outNode: AudioNode = (() => {
+      if (Math.abs(pan) > 0.05 && this.ctx && this.masterGain) {
+        const panner = this.ctx.createStereoPanner();
+        panner.pan.setValueAtTime(THREE_CLAMP(pan, -0.95, 0.95), now);
+        panner.connect(this.masterGain);
+        return panner;
+      }
+      return this.masterGain!;
+    })();
+
+    // Deep sub-bass concussion
+    const osc = this.ctx.createOscillator();
+    const oscGain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(105, now);
+    osc.frequency.exponentialRampToValueAtTime(22, now + 0.65);
+    oscGain.gain.setValueAtTime(0.85 * atten, now);
+    oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.72);
+    osc.connect(oscGain);
+    oscGain.connect(outNode);
+    osc.start(now);
+    osc.stop(now + 0.75);
+
+    // Wide blast roar
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(980, now);
+    filter.frequency.exponentialRampToValueAtTime(95, now + 1.35);
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(0.88 * atten, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 1.45);
+    noise.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(outNode);
+    noise.start(now);
+    noise.stop(now + 1.5);
+  }
+
+  public updateSiren(policeActive: boolean, emsActive: boolean, closestDist: number, dt: number): void {
+    if (!this.ctx || !this.masterGain) return;
+    if ((!policeActive && !emsActive) || this.muted || closestDist > 155) {
+      if (this.sirenGain) {
+        this.sirenGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.08);
+      }
+      return;
+    }
+
+    if (!this.sirenOsc || !this.sirenGain) {
+      this.sirenOsc = this.ctx.createOscillator();
+      this.sirenOsc.type = 'sawtooth';
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 1450;
+      this.sirenGain = this.ctx.createGain();
+      this.sirenGain.gain.value = 0;
+      this.sirenOsc.connect(filter);
+      filter.connect(this.sirenGain);
+      this.sirenGain.connect(this.masterGain);
+      this.sirenOsc.start();
+    }
+
+    this.sirenPhase += dt * (policeActive ? 2.4 : 1.5);
+    const now = this.ctx.currentTime;
+    const freq = policeActive
+      ? 680 + Math.sin(this.sirenPhase * Math.PI) * 260
+      : Math.sin(this.sirenPhase * Math.PI) > 0
+        ? 640
+        : 480;
+    const atten = Math.max(0.01, Math.exp(-closestDist * 0.02));
+    this.sirenOsc.frequency.setTargetAtTime(freq, now, 0.04);
+    this.sirenGain.gain.setTargetAtTime(0.085 * atten, now, 0.06);
+  }
+
   public playHorn(isMoto = false): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
@@ -316,7 +526,6 @@ class SoundEngine {
     }
 
     if (kind === 'helicopter') {
-      // Helicopter blade chop pulse
       if (this.engineGain) {
         this.engineGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.06);
       }
@@ -374,7 +583,7 @@ class SoundEngine {
   }
 
   public dispose(): void {
-    [this.engineOsc, this.engineSubOsc, this.rainSource, this.surfSource].forEach((node) => {
+    [this.engineOsc, this.engineSubOsc, this.rainSource, this.surfSource, this.sirenOsc].forEach((node) => {
       if (node) {
         try {
           node.stop();
@@ -391,6 +600,8 @@ class SoundEngine {
     this.engineOsc = null;
     this.engineSubOsc = null;
     this.engineGain = null;
+    this.sirenOsc = null;
+    this.sirenGain = null;
     this.rainSource = null;
     this.rainGain = null;
     this.surfSource = null;
@@ -398,6 +609,10 @@ class SoundEngine {
     this.surfPanner = null;
     this.noiseBuffer = null;
   }
+}
+
+function THREE_CLAMP(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
 }
 
 export const soundEngine = new SoundEngine();

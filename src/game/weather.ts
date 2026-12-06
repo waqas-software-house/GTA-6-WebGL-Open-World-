@@ -13,6 +13,7 @@ export interface WeatherAndSkySystem {
     uTime: { value: number };
   };
   rainPoints: THREE.Points;
+  setRainQuality: (fraction: number) => void;
   updateWeather: (
     dt: number,
     elapsed: number,
@@ -186,6 +187,12 @@ export function createWeatherAndSky(scene: THREE.Scene, isSoftwareGl: boolean): 
 
   let lightningTimer = 6.0;
   let lightningFlash = 0;
+  let activeRainCount = rainCount;
+
+  const setRainQuality = (fraction: number) => {
+    activeRainCount = Math.max(120, Math.round(rainCount * THREE.MathUtils.clamp(fraction, 0.15, 1)));
+    rainGeo.setDrawRange(0, activeRainCount);
+  };
 
   const updateWeather = (
     dt: number,
@@ -217,21 +224,28 @@ export function createWeatherAndSky(scene: THREE.Scene, isSoftwareGl: boolean): 
     const fallSpeed = isStorm ? 36 : 25;
     const windX = isStorm ? -6.8 : -2.0;
     const posAttr = rainGeo.attributes.position as THREE.BufferAttribute;
+    const arr = posAttr.array as Float32Array;
+    const cx = centerPos.x;
+    const cy = centerPos.y;
+    const cz = centerPos.z;
 
-    for (let i = 0; i < rainCount; i++) {
-      let rx = posAttr.getX(i) + windX * dt;
-      let ry = posAttr.getY(i) - fallSpeed * dt;
-      let rz = posAttr.getZ(i);
+    for (let i = 0; i < activeRainCount; i++) {
+      const idx = i * 3;
+      let rx = arr[idx] + windX * dt;
+      let ry = arr[idx + 1] - fallSpeed * dt;
+      let rz = arr[idx + 2];
 
       if (ry < 0) {
-        ry = centerPos.y + 26 + Math.random() * 4;
-        rx = centerPos.x + (Math.random() - 0.5) * 68;
-        rz = centerPos.z + (Math.random() - 0.5) * 68;
+        ry = cy + 26 + Math.random() * 4;
+        rx = cx + (Math.random() - 0.5) * 68;
+        rz = cz + (Math.random() - 0.5) * 68;
       }
-      rx = centerPos.x + ((((rx - centerPos.x + 34) % 68) + 68) % 68) - 34;
-      rz = centerPos.z + ((((rz - centerPos.z + 34) % 68) + 68) % 68) - 34;
+      rx = cx + ((((rx - cx + 34) % 68) + 68) % 68) - 34;
+      rz = cz + ((((rz - cz + 34) % 68) + 68) % 68) - 34;
 
-      posAttr.setXYZ(i, rx, ry, rz);
+      arr[idx] = rx;
+      arr[idx + 1] = ry;
+      arr[idx + 2] = rz;
     }
     posAttr.needsUpdate = true;
 
@@ -250,6 +264,7 @@ export function createWeatherAndSky(scene: THREE.Scene, isSoftwareGl: boolean): 
     skyMesh,
     skyUniforms,
     rainPoints,
+    setRainQuality,
     updateWeather,
     dispose: () => {
       skyMat.dispose();

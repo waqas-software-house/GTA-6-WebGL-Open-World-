@@ -1,16 +1,141 @@
 import * as THREE from 'three';
 import { AABB, DynamicProp, VehicleData } from './types';
 
+/**
+ * 2D Uniform Spatial Hash Grid (32m cells) for O(1) static AABB collision
+ * and ballistic ray queries instead of scanning 1,400+ colliders per actor.
+ */
+export class SpatialColliderIndex {
+  private readonly cellSize = 32;
+  private readonly cells = new Map<number, AABB[]>();
+  private readonly queryScratch: AABB[] = [];
+  private readonly seenSet = new Set<AABB>();
+  private readonly allColliders: AABB[];
+
+  constructor(colliders: AABB[]) {
+    this.allColliders = colliders;
+    for (let i = 0; i < colliders.length; i++) {
+      const b = colliders[i];
+      const minCX = Math.floor(b.minX / this.cellSize);
+      const maxCX = Math.floor(b.maxX / this.cellSize);
+      const minCZ = Math.floor(b.minZ / this.cellSize);
+      const maxCZ = Math.floor(b.maxZ / this.cellSize);
+      for (let cx = minCX; cx <= maxCX; cx++) {
+        for (let cz = minCZ; cz <= maxCZ; cz++) {
+          const key = ((cx + 512) << 12) | ((cz + 512) & 0xfff);
+          let bucket = this.cells.get(key);
+          if (!bucket) {
+            bucket = [];
+            this.cells.set(key, bucket);
+          }
+          bucket.push(b);
+        }
+      }
+    }
+  }
+
+  public queryBox(minX: number, maxX: number, minZ: number, maxZ: number): AABB[] {
+    const out = this.queryScratch;
+    out.length = 0;
+    this.seenSet.clear();
+
+    const minCX = Math.floor(minX / this.cellSize);
+    const maxCX = Math.floor(maxX / this.cellSize);
+    const minCZ = Math.floor(minZ / this.cellSize);
+    const maxCZ = Math.floor(maxZ / this.cellSize);
+
+    for (let cx = minCX; cx <= maxCX; cx++) {
+      for (let cz = minCZ; cz <= maxCZ; cz++) {
+        const key = ((cx + 512) << 12) | ((cz + 512) & 0xfff);
+        const bucket = this.cells.get(key);
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const b = bucket[i];
+          if (!this.seenSet.has(b)) {
+            this.seenSet.add(b);
+            out.push(b);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  public queryNear(x: number, z: number, radius: number): AABB[] {
+    return this.queryBox(x - radius, x + radius, z - radius, z + radius);
+  }
+
+  public queryRaySegment(
+    ox: number,
+    oz: number,
+    dx: number,
+    dz: number,
+    maxDist: number,
+  ): AABB[] {
+    const endX = ox + dx * maxDist;
+    const endZ = oz + dz * maxDist;
+    if (maxDist <= 64) {
+      return this.queryBox(
+        Math.min(ox, endX) - 2,
+        Math.max(ox, endX) + 2,
+        Math.min(oz, endZ) - 2,
+        Math.max(oz, endZ) + 2,
+      );
+    }
+
+    // Step along ray in cell-sized strides for long-range rifle/sniper shots
+    const out = this.queryScratch;
+    out.length = 0;
+    this.seenSet.clear();
+
+    const step = this.cellSize * 0.65;
+    const numSteps = Math.ceil(maxDist / step);
+    for (let s = 0; s <= numSteps; s++) {
+      const t = Math.min(maxDist, s * step);
+      const px = ox + dx * t;
+      const pz = oz + dz * t;
+      const minCX = Math.floor((px - 8) / this.cellSize);
+      const maxCX = Math.floor((px + 8) / this.cellSize);
+      const minCZ = Math.floor((pz - 8) / this.cellSize);
+      const maxCZ = Math.floor((pz + 8) / this.cellSize);
+      for (let cx = minCX; cx <= maxCX; cx++) {
+        for (let cz = minCZ; cz <= maxCZ; cz++) {
+          const key = ((cx + 512) << 12) | ((cz + 512) & 0xfff);
+          const bucket = this.cells.get(key);
+          if (!bucket) continue;
+          for (let i = 0; i < bucket.length; i++) {
+            const b = bucket[i];
+            if (!this.seenSet.has(b)) {
+              this.seenSet.add(b);
+              out.push(b);
+            }
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  public getAll(): AABB[] {
+    return this.allColliders;
+  }
+}
+
 export function resolveCylinderStaticCollisions(
   pos: THREE.Vector3,
   radius: number,
   actorHeight: number,
-  colliders: AABB[],
+  collidersOrGrid: AABB[] | SpatialColliderIndex,
   vehicles: VehicleData[],
 ): void {
+  const nearby =
+    collidersOrGrid instanceof SpatialColliderIndex
+      ? collidersOrGrid.queryNear(pos.x, pos.z, radius + 2.5)
+      : collidersOrGrid;
+
   // 1. Static AABBs (buildings, poles, palms, raised steps)
-  for (let i = 0; i < colliders.length; i++) {
-    const box = colliders[i];
+  for (let i = 0; i < nearby.length; i++) {
+    const box = nearby[i];
     // Vertical overlap check (allow walking/landing smoothly on top of platforms)
     if (pos.y + actorHeight <= box.minY + 0.05 || pos.y >= box.maxY - 0.32) {
       continue;
@@ -29,7 +154,6 @@ export function resolveCylinderStaticCollisions(
         pos.x += (dx / dist) * push;
         pos.z += (dz / dist) * push;
       } else {
-        // Center inside box: push out along nearest edge
         const leftPen = pos.x - box.minX;
         const rightPen = box.maxX - pos.x;
         const backPen = pos.z - box.minZ;
@@ -43,14 +167,16 @@ export function resolveCylinderStaticCollisions(
     }
   }
 
-  // 2. Oriented Vehicle Colliders (using local space transform)
+  // 2. Oriented Vehicle Colliders (using fast radial pre-filter + local space transform)
   for (let i = 0; i < vehicles.length; i++) {
     const v = vehicles[i];
     if (v.occupiedByPlayer) continue;
-    if (pos.y >= v.position.y + v.height - 0.32) continue;
-
     const dx = pos.x - v.position.x;
     const dz = pos.z - v.position.z;
+    const maxR = v.halfLength + radius + 1.2;
+    if (dx * dx + dz * dz > maxR * maxR) continue;
+    if (pos.y >= v.position.y + v.height - 0.32) continue;
+
     const cos = Math.cos(-v.heading);
     const sin = Math.sin(-v.heading);
     const localX = dx * cos - dz * sin;
@@ -68,7 +194,6 @@ export function resolveCylinderStaticCollisions(
       const pushLX = (lx / dist) * push;
       const pushLZ = (lz / dist) * push;
 
-      // Rotate push back to world space
       const wCos = Math.cos(v.heading);
       const wSin = Math.sin(v.heading);
       pos.x += pushLX * wCos - pushLZ * wSin;
@@ -76,9 +201,9 @@ export function resolveCylinderStaticCollisions(
     }
   }
 
-  // World playable perimeter (Metro Core + Airport + Residential Estates + Mountains + Beach)
-  pos.x = THREE.MathUtils.clamp(pos.x, -340, 220);
-  pos.z = THREE.MathUtils.clamp(pos.z, -300, 300);
+  // World playable perimeter (Metro Core + Airport + Fort Horizon + Countryside + Beach)
+  pos.x = THREE.MathUtils.clamp(pos.x, -670, 350);
+  pos.z = THREE.MathUtils.clamp(pos.z, -670, 610);
 }
 
 export function getSupportHeightAt(
@@ -100,12 +225,14 @@ export function getSupportHeightAt(
     }
   }
 
-  // Allow jumping onto parked/slow car roofs & hoods!
+  // Allow jumping onto parked/slow car roofs & hoods
   for (let i = 0; i < vehicles.length; i++) {
     const v = vehicles[i];
     if (v.occupiedByPlayer) continue;
     const dx = x - v.position.x;
     const dz = z - v.position.z;
+    const maxR = v.halfLength + 1.0;
+    if (dx * dx + dz * dz > maxR * maxR) continue;
     const cos = Math.cos(-v.heading);
     const sin = Math.sin(-v.heading);
     const localX = dx * cos - dz * sin;
@@ -126,23 +253,41 @@ export function updateDynamicProps(
   dt: number,
   playerPos: THREE.Vector3,
   playerVel: THREE.Vector3,
-  colliders: AABB[],
+  collidersOrGrid: AABB[] | SpatialColliderIndex,
   vehicles: VehicleData[],
   groundFn: (x: number, z: number) => number,
 ): void {
+  const playerSpeed = playerVel.length();
   for (let i = 0; i < props.length; i++) {
     const p = props[i];
+    if (p.exploded) continue;
 
-    // Hit flash decay
     if (p.hitFlash > 0) {
       p.hitFlash = Math.max(0, p.hitFlash - dt * 4);
     }
 
-    // Player body push against dynamic props
     const pdx = p.position.x - playerPos.x;
     const pdz = p.position.z - playerPos.z;
-    const minDist = p.radius + 0.36;
     const distSq = pdx * pdx + pdz * pdz;
+
+    // Skip far props completely when sleeping
+    if (p.sleeping && distSq > 48 * 48) {
+      let wakeByCar = false;
+      for (let j = 0; j < vehicles.length; j++) {
+        const v = vehicles[j];
+        if (!v.mesh.visible || Math.abs(v.speed) <= 1.2) continue;
+        const vdx = p.position.x - v.position.x;
+        const vdz = p.position.z - v.position.z;
+        const rSum = p.radius + v.halfWidth + 0.6;
+        if (vdx * vdx + vdz * vdz < rSum * rSum) {
+          wakeByCar = true;
+          break;
+        }
+      }
+      if (!wakeByCar) continue;
+    }
+
+    const minDist = p.radius + 0.36;
     if (distSq < minDist * minDist && Math.abs(p.position.y - (playerPos.y + 0.6)) < 1.1) {
       const dist = Math.max(0.01, Math.sqrt(distSq));
       const nx = pdx / dist;
@@ -150,8 +295,8 @@ export function updateDynamicProps(
       const overlap = minDist - dist;
       p.position.x += nx * overlap * 0.7;
       p.position.z += nz * overlap * 0.7;
-      p.velocity.x += nx * (2.5 + playerVel.length() * 0.45);
-      p.velocity.z += nz * (2.5 + playerVel.length() * 0.45);
+      p.velocity.x += nx * (2.5 + playerSpeed * 0.45);
+      p.velocity.z += nz * (2.5 + playerSpeed * 0.45);
       p.velocity.y += 1.1;
       p.angularVelocity.set(nz * 4, 0, -nx * 4);
       p.sleeping = false;
@@ -160,27 +305,25 @@ export function updateDynamicProps(
     // Vehicle collision with dynamic props
     for (let j = 0; j < vehicles.length; j++) {
       const v = vehicles[j];
+      const speedAbs = Math.abs(v.speed);
+      if (speedAbs <= 1.2) continue;
       const vdx = p.position.x - v.position.x;
       const vdz = p.position.z - v.position.z;
       const rSum = p.radius + v.halfWidth + 0.45;
       if (vdx * vdx + vdz * vdz < rSum * rSum) {
-        const speedAbs = Math.abs(v.speed);
-        if (speedAbs > 1.2) {
-          const dist = Math.max(0.1, Math.hypot(vdx, vdz));
-          const nx = vdx / dist;
-          const nz = vdz / dist;
-          p.velocity.x += nx * (speedAbs * 0.85 + 3.5);
-          p.velocity.z += nz * (speedAbs * 0.85 + 3.5);
-          p.velocity.y += 3.2 + speedAbs * 0.22;
-          p.angularVelocity.set((Math.random() - 0.5) * 12, (Math.random() - 0.5) * 8, (Math.random() - 0.5) * 12);
-          p.sleeping = false;
-        }
+        const dist = Math.max(0.1, Math.hypot(vdx, vdz));
+        const nx = vdx / dist;
+        const nz = vdz / dist;
+        p.velocity.x += nx * (speedAbs * 0.85 + 3.5);
+        p.velocity.z += nz * (speedAbs * 0.85 + 3.5);
+        p.velocity.y += 3.2 + speedAbs * 0.22;
+        p.angularVelocity.set((Math.random() - 0.5) * 12, (Math.random() - 0.5) * 8, (Math.random() - 0.5) * 12);
+        p.sleeping = false;
       }
     }
 
     if (p.sleeping) continue;
 
-    // Integrate gravity & drag
     p.velocity.y -= 20.0 * dt;
     p.position.addScaledVector(p.velocity, dt);
 
@@ -188,7 +331,6 @@ export function updateDynamicProps(
     p.mesh.rotation.y += p.angularVelocity.y * dt;
     p.mesh.rotation.z += p.angularVelocity.z * dt;
 
-    // Ground bounce
     const gy = groundFn(p.position.x, p.position.z) + p.halfHeight;
     if (p.position.y <= gy) {
       p.position.y = gy;
@@ -209,9 +351,12 @@ export function updateDynamicProps(
       }
     }
 
-    // Bounce off static buildings
-    for (let k = 0; k < colliders.length; k++) {
-      const b = colliders[k];
+    const nearby =
+      collidersOrGrid instanceof SpatialColliderIndex
+        ? collidersOrGrid.queryNear(p.position.x, p.position.z, p.radius + 2.0)
+        : collidersOrGrid;
+    for (let k = 0; k < nearby.length; k++) {
+      const b = nearby[k];
       if (p.position.y > b.maxY) continue;
       const cx = THREE.MathUtils.clamp(p.position.x, b.minX, b.maxX);
       const cz = THREE.MathUtils.clamp(p.position.z, b.minZ, b.maxZ);
@@ -232,8 +377,8 @@ export function updateDynamicProps(
       }
     }
 
-    p.position.x = THREE.MathUtils.clamp(p.position.x, -338, 218);
-    p.position.z = THREE.MathUtils.clamp(p.position.z, -298, 298);
+    p.position.x = THREE.MathUtils.clamp(p.position.x, -668, 348);
+    p.position.z = THREE.MathUtils.clamp(p.position.z, -668, 608);
     p.mesh.position.copy(p.position);
   }
 }
@@ -241,7 +386,7 @@ export function updateDynamicProps(
 export function clampCameraOutsideBuildings(
   target: THREE.Vector3,
   desiredCamPos: THREE.Vector3,
-  colliders: AABB[],
+  collidersOrGrid: AABB[] | SpatialColliderIndex,
   groundFn: (x: number, z: number) => number,
   outPos: THREE.Vector3,
 ): void {
@@ -261,9 +406,18 @@ export function clampCameraOutsideBuildings(
   const minFraction = Math.min(0.45, 0.42 / totalLen);
   let minT = 1.0;
 
-  // Exact continuous ray-vs-AABB slab intersection (zero discrete step popping)
-  for (let i = 0; i < colliders.length; i++) {
-    const b = colliders[i];
+  const nearby =
+    collidersOrGrid instanceof SpatialColliderIndex
+      ? collidersOrGrid.queryBox(
+          Math.min(target.x, desiredCamPos.x) - 2,
+          Math.max(target.x, desiredCamPos.x) + 2,
+          Math.min(target.z, desiredCamPos.z) - 2,
+          Math.max(target.z, desiredCamPos.z) + 2,
+        )
+      : collidersOrGrid;
+
+  for (let i = 0; i < nearby.length; i++) {
+    const b = nearby[i];
     if (
       b.tag !== 'building' &&
       b.tag !== 'bridge' &&
@@ -302,7 +456,6 @@ export function clampCameraOutsideBuildings(
 
   outPos.set(target.x + dirX * minT, target.y + dirY * minT, target.z + dirZ * minT);
 
-  // Continuous terrain slope clearance along camera ray
   let maxGroundReq = groundFn(outPos.x, outPos.z) + 0.42;
   for (let s = 1; s <= 5; s++) {
     const st = (s / 6) * minT;

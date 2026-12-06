@@ -61,6 +61,38 @@ const MISSIONS: MissionTemplate[] = [
       { x: 0, y: 42, z: -30, radius: 16.0, label: 'Soar over Downtown Skyline (42m)' },
     ],
   },
+  {
+    id: 'tunnel_pursuit',
+    title: 'Emerald Tunnel Blitz',
+    description: 'Race north through the Emerald Mountain Tunnel to Pinewood Route Diner.',
+    reward: 2800,
+    steps: [
+      { x: 0, y: 0.2, z: -172, radius: 7.0, label: 'Enter Emerald Mountain Tunnel South' },
+      { x: 0, y: 0.2, z: -248, radius: 7.5, label: 'Speed through Tunnel Core' },
+      { x: -33, y: 0.2, z: -395, radius: 6.5, label: 'Arrive at Pinewood Route Diner' },
+    ],
+  },
+  {
+    id: 'fort_horizon_raid',
+    title: 'Fort Horizon Infiltration',
+    description: 'Breach Fort Horizon Military Base, reach the Command Bunker, and extract by Gunship.',
+    reward: 4800,
+    steps: [
+      { x: -264, y: 0.2, z: -360, radius: 7.5, label: 'Breach Fort Horizon East Gate' },
+      { x: -350, y: 0.2, z: -335, radius: 6.5, label: 'Reach Fort Horizon Command Bunker' },
+      { x: -302, y: 0.2, z: -296, radius: 7.5, label: 'Extract via Valkyrie Gunship Pad' },
+    ],
+  },
+  {
+    id: 'seaport_armory',
+    title: 'Seaport Docks Lockdown',
+    description: 'Sweep the Vice Seaport Cargo Yard and report back to Vice Medical Bay.',
+    reward: 2400,
+    steps: [
+      { x: -135, y: 0.2, z: 332, radius: 7.0, label: 'Sweep Vice Seaport Depot' },
+      { x: 18, y: 0.2, z: 65, radius: 6.5, label: 'Return to Vice Medical Center' },
+    ],
+  },
 ];
 
 export class MissionManager {

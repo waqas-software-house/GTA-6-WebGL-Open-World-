@@ -16,6 +16,7 @@ import {
   groundHeightAt,
   mountainRoadCenterX,
 } from './terrain';
+import { SpatialColliderIndex } from './physics';
 import { ProceduralTextureSet } from './textures';
 import { AABB, BuildingFootprint, DynamicProp, PickupData } from './types';
 
@@ -42,6 +43,7 @@ interface SectorBucket {
 export interface CityWorld {
   root: THREE.Group;
   colliders: AABB[];
+  spatialGrid: SpatialColliderIndex;
   walkableSurfaces: AABB[];
   dynamicProps: DynamicProp[];
   pickups: PickupData[];
@@ -58,7 +60,8 @@ export interface CityWorld {
   getDistrictAt: (x: number, z: number) => string;
   getInteriorAt: (x: number, z: number) => string | null;
   getSurfaceAt: (x: number, z: number) => 'asphalt' | 'sand' | 'marble' | 'grass' | 'rock';
-  updateStreaming: (camera: THREE.Camera, focusPos: THREE.Vector3) => void;
+  updateStreaming: (camera: THREE.Camera, focusPos: THREE.Vector3, streamRadius?: number) => void;
+  setOuterShadowsEnabled: (enabled: boolean) => void;
 }
 
 export function createCityWorld(
@@ -76,11 +79,12 @@ export function createCityWorld(
   const neonMaterials: THREE.MeshStandardMaterial[] = [];
   const streetLampMaterials: THREE.MeshStandardMaterial[] = [];
   const interiorLights: THREE.PointLight[] = [];
+  const outerShadowObjects: THREE.Object3D[] = [];
 
-  // Sector Streaming (120m x 120m sectors) + THREE.LOD Registry
+  // Sector Streaming (160m x 160m sectors) + THREE.LOD Registry
   const sectors = new Map<string, SectorBucket>();
   const lodNodes: THREE.LOD[] = [];
-  const SECTOR_SIZE = 120;
+  const SECTOR_SIZE = 160;
 
   const getSectorGroup = (x: number, z: number): THREE.Group => {
     const sx = Math.floor(x / SECTOR_SIZE);
@@ -108,7 +112,7 @@ export function createCityWorld(
     isSoftwareGl,
   );
 
-  // 2. Beach, Boardwalk & Ocean Pier
+  // 2. Beach, Extended Boardwalk & Ocean Pier
   const sandMat = new THREE.MeshStandardMaterial({
     map: textures.sandMap,
     normalMap: textures.sandNormal,
@@ -116,7 +120,7 @@ export function createCityWorld(
     roughness: 0.92,
     metalness: 0.02,
   });
-  const beachGeo = new THREE.PlaneGeometry(66, 760, 14, 1);
+  const beachGeo = new THREE.PlaneGeometry(66, 1320, 14, 1);
   beachGeo.rotateX(-Math.PI / 2);
   const bPos = beachGeo.attributes.position as THREE.BufferAttribute;
   for (let i = 0; i < bPos.count; i++) {
@@ -131,7 +135,7 @@ export function createCityWorld(
   }
   beachGeo.computeVertexNormals();
   const beachMesh = new THREE.Mesh(beachGeo, sandMat);
-  beachMesh.position.set(117, 0, 20);
+  beachMesh.position.set(117, 0, -20);
   beachMesh.receiveShadow = !isSoftwareGl;
   root.add(beachMesh);
 
@@ -140,8 +144,8 @@ export function createCityWorld(
     roughness: 0.82,
     metalness: 0.04,
   });
-  const boardwalk = new THREE.Mesh(new THREE.BoxGeometry(7, 0.35, 365), woodMat);
-  boardwalk.position.set(87.5, 0.175, 58);
+  const boardwalk = new THREE.Mesh(new THREE.BoxGeometry(7, 0.35, 680), woodMat);
+  boardwalk.position.set(87.5, 0.175, 160);
   boardwalk.receiveShadow = !isSoftwareGl;
   root.add(boardwalk);
   walkableSurfaces.push({
@@ -149,8 +153,8 @@ export function createCityWorld(
     maxX: 91,
     minY: 0,
     maxY: 0.35,
-    minZ: -125,
-    maxZ: 240,
+    minZ: -185,
+    maxZ: 500,
     tag: 'boardwalk',
   });
 
@@ -478,8 +482,8 @@ export function createCityWorld(
 
   const seawallMat = new THREE.MeshStandardMaterial({ color: 0x71717a, roughness: 0.8 });
   for (const sz of [CANAL_Z_MIN + 0.4, CANAL_Z_MAX - 0.4]) {
-    const wall = new THREE.Mesh(new THREE.BoxGeometry(208, 2.2, 0.8), seawallMat);
-    wall.position.set(-16, -0.7, sz);
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(360, 2.2, 0.8), seawallMat);
+    wall.position.set(-92, -0.7, sz);
     root.add(wall);
   }
 
@@ -1698,51 +1702,76 @@ export function createCityWorld(
   shrubInst.computeBoundingSphere();
   root.add(shrubInst);
 
-  // Alpine Pines (Mountains, Emerald Ridge, Foothills)
+  // Alpine Pines (Mountains, Emerald Ridge, Pinewood Valley Countryside - 420+ trees)
   const treeCoords: Array<[number, number]> = [];
-  for (let i = 0; i < 108; i++) {
-    const tx = -265 + ((i * 53) % 345);
-    const tz = -285 + ((i * 29) % 155);
+  for (let i = 0; i < 420; i++) {
+    const tx = -580 + ((i * 73) % 660);
+    const tz = -590 + ((i * 41) % 425);
+    if (Math.abs(tx) < 15 && tz < -118) continue; // Keep I-95 Tunnel highway clear
+    if (Math.abs(tz + 360) < 14 || Math.abs(tz + 520) < 14) continue; // Keep valley highways clear
+    if (Math.abs(tx + 240) < 14 || Math.abs(tx + 340) < 14) continue;
+    if (tx >= -445 && tx <= -255 && tz >= -445 && tz <= -250) continue; // Keep Military Base tarmac clear
+    if (Math.abs(tx + 33) < 28 && Math.abs(tz + 397) < 24) continue; // Keep Countryside Diner clear
     if (Math.abs(tx - mountainRoadCenterX(tz)) < 11) continue;
     if (Math.hypot(tx - -46, tz - -235) < 16) continue;
+    if (tx > 72) continue;
     treeCoords.push([tx, tz]);
   }
-  const pineTrunkGeo = new THREE.CylinderGeometry(0.18, 0.32, 3.6, 8);
+  const pineTrunkGeo = new THREE.CylinderGeometry(0.18, 0.32, 3.6, 7);
   pineTrunkGeo.translate(0, 1.8, 0);
-  const pineTrunkInst = new THREE.InstancedMesh(pineTrunkGeo, trunkMat, treeCoords.length);
-  const pineCrownGeo = new THREE.ConeGeometry(2.2, 5.4, 9);
+  const pineCrownGeo = new THREE.ConeGeometry(2.2, 5.4, 8);
   pineCrownGeo.translate(0, 5.6, 0);
-  const pineCrownInst = new THREE.InstancedMesh(pineCrownGeo, oakCrownMat, treeCoords.length);
-  pineTrunkInst.castShadow = !isSoftwareGl;
-  pineCrownInst.castShadow = !isSoftwareGl;
 
+  // Bucket alpine pines into 160m streaming sectors so distant forests cull completely
+  const pineBuckets = new Map<string, Array<{ tx: number; tz: number; idx: number }>>();
   treeCoords.forEach(([tx, tz], idx) => {
-    const gy = groundHeightAt(tx, tz);
-    const sc = 0.85 + ((idx * 13) % 10) * 0.06;
-    dummy.position.set(tx, gy, tz);
-    dummy.rotation.set(0, idx * 1.1, 0);
-    dummy.scale.setScalar(sc);
-    dummy.updateMatrix();
-    pineTrunkInst.setMatrixAt(idx, dummy.matrix);
-    pineCrownInst.setMatrixAt(idx, dummy.matrix);
-    tintColor.setHSL(0.36 + (idx % 4) * 0.02, 0.42, 0.28 + (idx % 3) * 0.05);
-    pineCrownInst.setColorAt(idx, tintColor);
+    const key = `${Math.floor(tx / SECTOR_SIZE)}_${Math.floor(tz / SECTOR_SIZE)}`;
+    let bucket = pineBuckets.get(key);
+    if (!bucket) {
+      bucket = [];
+      pineBuckets.set(key, bucket);
+    }
+    bucket.push({ tx, tz, idx });
   });
-  pineTrunkInst.instanceMatrix.needsUpdate = true;
-  pineCrownInst.instanceMatrix.needsUpdate = true;
-  if (pineCrownInst.instanceColor) pineCrownInst.instanceColor.needsUpdate = true;
-  pineTrunkInst.computeBoundingSphere();
-  pineCrownInst.computeBoundingSphere();
-  root.add(pineTrunkInst, pineCrownInst);
+  pineBuckets.forEach((items) => {
+    const secGroup = getSectorGroup(items[0].tx, items[0].tz);
+    const trunkChunk = new THREE.InstancedMesh(pineTrunkGeo, trunkMat, items.length);
+    const crownChunk = new THREE.InstancedMesh(pineCrownGeo, oakCrownMat, items.length);
+    trunkChunk.castShadow = false;
+    crownChunk.castShadow = !isSoftwareGl;
+    outerShadowObjects.push(crownChunk);
+    for (let k = 0; k < items.length; k++) {
+      const { tx, tz, idx } = items[k];
+      const gy = groundHeightAt(tx, tz);
+      const sc = 0.85 + ((idx * 13) % 10) * 0.065;
+      dummy.position.set(tx, gy, tz);
+      dummy.rotation.set(0, idx * 1.1, 0);
+      dummy.scale.setScalar(sc);
+      dummy.updateMatrix();
+      trunkChunk.setMatrixAt(k, dummy.matrix);
+      crownChunk.setMatrixAt(k, dummy.matrix);
+      tintColor.setHSL(0.36 + (idx % 4) * 0.02, 0.42, 0.28 + (idx % 3) * 0.05);
+      crownChunk.setColorAt(k, tintColor);
+    }
+    trunkChunk.instanceMatrix.needsUpdate = true;
+    crownChunk.instanceMatrix.needsUpdate = true;
+    if (crownChunk.instanceColor) crownChunk.instanceColor.needsUpdate = true;
+    trunkChunk.computeBoundingSphere();
+    crownChunk.computeBoundingSphere();
+    secGroup.add(trunkChunk, crownChunk);
+  });
 
-  // Stratified Mountain & Coastal Boulders (InstancedMesh)
+  // Stratified Mountain & Coastal Boulders (Chunked InstancedMesh)
   const boulderCoords: Array<[number, number, number]> = [];
-  for (let i = 0; i < 64; i++) {
-    const bx = -250 + ((i * 61) % 330);
-    const bz = -270 + ((i * 37) % 140);
+  for (let i = 0; i < 110; i++) {
+    const bx = -540 + ((i * 67) % 615);
+    const bz = -560 + ((i * 43) % 390);
+    if (Math.abs(bx) < 16) continue;
+    if (Math.abs(bz + 360) < 14 || Math.abs(bz + 520) < 14) continue;
+    if (bx >= -445 && bx <= -255 && bz >= -445 && bz <= -250) continue;
     if (Math.abs(bx - mountainRoadCenterX(bz)) < 10) continue;
     if (Math.hypot(bx - -46, bz - -235) < 14) continue;
-    boulderCoords.push([bx, bz, 1.1 + (i % 5) * 0.45]);
+    boulderCoords.push([bx, bz, 1.1 + (i % 5) * 0.48]);
   }
   const boulderGeo = new THREE.DodecahedronGeometry(1.0, 1);
   const boulderMat = new THREE.MeshStandardMaterial({
@@ -1750,18 +1779,503 @@ export function createCityWorld(
     normalMap: textures.rockNormal,
     roughness: 0.88,
   });
-  const boulderInst = new THREE.InstancedMesh(boulderGeo, boulderMat, boulderCoords.length);
+  const boulderBuckets = new Map<string, Array<{ bx: number; bz: number; sc: number; idx: number }>>();
   boulderCoords.forEach(([bx, bz, sc], idx) => {
-    const gy = groundHeightAt(bx, bz);
-    dummy.position.set(bx, gy + sc * 0.35, bz);
-    dummy.rotation.set(idx * 0.4, idx * 1.2, idx * 0.3);
-    dummy.scale.set(sc * 1.3, sc * 0.75, sc);
-    dummy.updateMatrix();
-    boulderInst.setMatrixAt(idx, dummy.matrix);
+    const key = `${Math.floor(bx / SECTOR_SIZE)}_${Math.floor(bz / SECTOR_SIZE)}`;
+    let bucket = boulderBuckets.get(key);
+    if (!bucket) {
+      bucket = [];
+      boulderBuckets.set(key, bucket);
+    }
+    bucket.push({ bx, bz, sc, idx });
   });
-  boulderInst.instanceMatrix.needsUpdate = true;
-  boulderInst.computeBoundingSphere();
-  root.add(boulderInst);
+  boulderBuckets.forEach((items) => {
+    const secGroup = getSectorGroup(items[0].bx, items[0].bz);
+    const bInst = new THREE.InstancedMesh(boulderGeo, boulderMat, items.length);
+    for (let k = 0; k < items.length; k++) {
+      const { bx, bz, sc, idx } = items[k];
+      const gy = groundHeightAt(bx, bz);
+      dummy.position.set(bx, gy + sc * 0.35, bz);
+      dummy.rotation.set(idx * 0.4, idx * 1.2, idx * 0.3);
+      dummy.scale.set(sc * 1.3, sc * 0.75, sc);
+      dummy.updateMatrix();
+      bInst.setMatrixAt(k, dummy.matrix);
+    }
+    bInst.instanceMatrix.needsUpdate = true;
+    bInst.computeBoundingSphere();
+    secGroup.add(bInst);
+  });
+
+  // 12B. Emerald Mountain Highway Tunnel (x = 0, z = -318..-175), Highway Gantries, Fort Horizon Military Base, Seaport & Countryside
+  const buildMountainTunnel = () => {
+    const tunnelLen = 143; // z = -318 to -175
+    const centerZ = -246.5;
+    const tunGroup = new THREE.Group();
+
+    const tunConcreteMat = new THREE.MeshStandardMaterial({
+      map: textures.buildingStoneMap,
+      color: 0x64748b,
+      roughness: 0.78,
+    });
+    const cliffRockMat = new THREE.MeshStandardMaterial({
+      map: textures.rockMap,
+      normalMap: textures.rockNormal,
+      color: 0x78716c,
+      roughness: 0.9,
+    });
+    const stripLightMat = new THREE.MeshStandardMaterial({
+      color: 0xffedd5,
+      emissive: 0xfdba74,
+      emissiveIntensity: 2.0,
+      roughness: 0.2,
+    });
+    neonMaterials.push(stripLightMat);
+
+    // Side concrete retaining walls & ceiling vault slab
+    for (const sx of [-9.4, 9.4]) {
+      const wall = new THREE.Mesh(new THREE.BoxGeometry(2.0, 7.2, tunnelLen), tunConcreteMat);
+      wall.position.set(sx, 3.6, centerZ);
+      wall.receiveShadow = !isSoftwareGl;
+      tunGroup.add(wall);
+      colliders.push({
+        minX: sx - 1.0,
+        maxX: sx + 1.0,
+        minY: 0,
+        maxY: 7.4,
+        minZ: -318,
+        maxZ: -175,
+        tag: 'building',
+      });
+    }
+
+    const roofSlab = new THREE.Mesh(new THREE.BoxGeometry(21.2, 2.4, tunnelLen), tunConcreteMat);
+    roofSlab.position.set(0, 7.2, centerZ);
+    tunGroup.add(roofSlab);
+    colliders.push({
+      minX: -10.8,
+      maxX: 10.8,
+      minY: 6.0,
+      maxY: 26,
+      minZ: -318,
+      maxZ: -175,
+      tag: 'building',
+    });
+
+    // Sculpted rock ridge cap spanning cleanly over the tunnel so mountain ridge looks unbroken overhead
+    for (let rz = -306; rz <= -186; rz += 18) {
+      const ridgeH = 14 + Math.sin(((rz + 318) / 143) * Math.PI) * 14;
+      const cap = new THREE.Mesh(new THREE.DodecahedronGeometry(13.5, 1), cliffRockMat);
+      cap.position.set((rz % 12) - 4, 8.2 + ridgeH * 0.35, rz);
+      cap.scale.set(1.35, 0.72, 1.25);
+      tunGroup.add(cap);
+    }
+
+    // Portal arches & illuminated highway overhead gantries
+    const signMat = new THREE.MeshStandardMaterial({
+      color: 0x065f46,
+      emissive: 0x047857,
+      emissiveIntensity: 0.7,
+      roughness: 0.4,
+    });
+    for (const pz of [-175.4, -317.6]) {
+      const lintel = new THREE.Mesh(new THREE.BoxGeometry(21.6, 2.2, 1.6), tunConcreteMat);
+      lintel.position.set(0, 7.3, pz);
+      const signBoard = new THREE.Mesh(new THREE.BoxGeometry(11.5, 1.6, 0.3), signMat);
+      signBoard.position.set(0, 7.4, pz + (pz > -200 ? 0.95 : -0.95));
+      tunGroup.add(lintel, signBoard);
+    }
+
+    // Overhead tunnel ceiling LED strip fixtures
+    for (let lz = -308; lz <= -184; lz += 16) {
+      const fixture = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.22, 1.8), stripLightMat);
+      fixture.position.set(0, 5.95, lz);
+      tunGroup.add(fixture);
+    }
+    for (const plZ of [-205, -246, -288]) {
+      const tLight = new THREE.PointLight(0xfdba74, 24, 46, 1.4);
+      tLight.position.set(0, 5.3, plZ);
+      tunGroup.add(tLight);
+      interiorLights.push(tLight);
+    }
+
+    root.add(tunGroup);
+    buildings.push({ x: 0, z: centerZ, w: 20, d: tunnelLen, h: 12, category: 'bridge' });
+  };
+  buildMountainTunnel();
+
+  const buildFortHorizonMilitaryBase = () => {
+    const cx = -350;
+    const cz = -345;
+    const g = new THREE.Group();
+
+    const milWallMat = new THREE.MeshStandardMaterial({
+      map: textures.buildingStoneMap,
+      color: 0x57534e,
+      roughness: 0.84,
+    });
+    const oliveMat = new THREE.MeshStandardMaterial({ color: 0x3f4a3c, roughness: 0.72, metalness: 0.25 });
+    const steelTowerMat = new THREE.MeshStandardMaterial({ color: 0x3f3f46, roughness: 0.45, metalness: 0.75 });
+    const beaconRedMat = new THREE.MeshStandardMaterial({
+      color: 0xef4444,
+      emissive: 0xef4444,
+      emissiveIntensity: 2.0,
+    });
+    neonMaterials.push(beaconRedMat);
+
+    // Perimeter blast walls with wide East Entry Gate (z: -372..-348) & South Gate (x: -352..-328)
+    const perimWalls: Array<[number, number, number, number]> = [
+      [-350, -434, 170, 2.2], // North blast wall
+      [-434, -345, 2.2, 178], // West blast wall
+      [-392, -256, 84, 2.2], // South-West blast wall
+      [-298, -256, 68, 2.2], // South-East blast wall
+      [-266, -404, 2.2, 62], // East-North blast wall
+      [-266, -300, 2.2, 88], // East-South blast wall
+    ];
+    for (const [wx, wz, ww, wd] of perimWalls) {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(ww, 4.6, wd), milWallMat);
+      m.position.set(wx, 2.3, wz);
+      m.castShadow = !isSoftwareGl;
+      m.receiveShadow = !isSoftwareGl;
+      g.add(m);
+      colliders.push({
+        minX: wx - ww * 0.5,
+        maxX: wx + ww * 0.5,
+        minY: 0,
+        maxY: 4.8,
+        minZ: wz - wd * 0.5,
+        maxZ: wz + wd * 0.5,
+        tag: 'building',
+      });
+    }
+
+    // Guard Watchtowers
+    for (const [tx, tz] of [
+      [-428, -428],
+      [-272, -428],
+      [-428, -262],
+      [-272, -262],
+    ]) {
+      const leg = new THREE.Mesh(new THREE.BoxGeometry(3.2, 10.5, 3.2), steelTowerMat);
+      leg.position.set(tx, 5.25, tz);
+      const cabin = new THREE.Mesh(new THREE.BoxGeometry(4.6, 2.8, 4.6), oliveMat);
+      cabin.position.set(tx, 11.8, tz);
+      const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.32, 8, 6), beaconRedMat);
+      beacon.position.set(tx, 13.6, tz);
+      g.add(leg, cabin, beacon);
+      colliders.push({ minX: tx - 1.8, maxX: tx + 1.8, minY: 0, maxY: 13.2, minZ: tz - 1.8, maxZ: tz + 1.8, tag: 'building' });
+      buildings.push({ x: tx, z: tz, w: 4.6, d: 4.6, h: 13.2, category: 'industrial' });
+    }
+
+    // Twin Camo Hangars on West Side of Compound
+    for (const hz of [-396, -296]) {
+      const hx = -398;
+      const hangarShell = new THREE.Mesh(new THREE.BoxGeometry(28, 9.2, 24), oliveMat);
+      hangarShell.position.set(hx, 4.6, hz);
+      hangarShell.castShadow = !isSoftwareGl;
+      g.add(hangarShell);
+      colliders.push({ minX: hx - 14, maxX: hx + 14, minY: 0, maxY: 9.4, minZ: hz - 12, maxZ: hz + 12, tag: 'building' });
+      buildings.push({ x: hx, z: hz, w: 28, d: 24, h: 9.2, category: 'airport' });
+    }
+
+    // Walk-In Fort Horizon Command Bunker (x: -364..-336, z: -346..-324, South Door open)
+    const bx = -350;
+    const bz = -335;
+    const bw = 28;
+    const bd = 22;
+    const bh = 5.4;
+    const bunkerFloor = new THREE.Mesh(new THREE.BoxGeometry(bw, 0.24, bd), concreteMat);
+    bunkerFloor.position.set(bx, 0.14, bz);
+    const bunkerRoof = new THREE.Mesh(new THREE.BoxGeometry(bw + 1.2, 0.9, bd + 1.2), milWallMat);
+    bunkerRoof.position.set(bx, bh, bz);
+    g.add(bunkerFloor, bunkerRoof);
+
+    const bunkerWalls: Array<[number, number, number, number]> = [
+      [bx, bz - bd * 0.5 + 0.5, bw, 1.0],
+      [bx - bw * 0.5 + 0.5, bz, 1.0, bd],
+      [bx + bw * 0.5 - 0.5, bz, 1.0, bd],
+      [bx - 9, bz + bd * 0.5 - 0.5, 10, 1.0],
+      [bx + 9, bz + bd * 0.5 - 0.5, 10, 1.0],
+    ];
+    for (const [wx, wz, ww, wd] of bunkerWalls) {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(ww, bh, wd), milWallMat);
+      m.position.set(wx, bh * 0.5, wz);
+      m.castShadow = !isSoftwareGl;
+      g.add(m);
+      colliders.push({ minX: wx - ww * 0.5, maxX: wx + ww * 0.5, minY: 0, maxY: bh, minZ: wz - wd * 0.5, maxZ: wz + wd * 0.5, tag: 'building' });
+    }
+    // Tactical War Table inside Bunker
+    const holoMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0ea5e9, emissiveIntensity: 1.5 });
+    neonMaterials.push(holoMat);
+    const warTable = new THREE.Mesh(new THREE.BoxGeometry(6.2, 1.05, 3.2), steelTowerMat);
+    warTable.position.set(bx, 0.72, bz);
+    const holoScreen = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.08, 2.4), holoMat);
+    holoScreen.position.set(bx, 1.28, bz);
+    const bunkerLight = new THREE.PointLight(0x7dd3fc, 16, 24, 1.4);
+    bunkerLight.position.set(bx, 4.1, bz);
+    g.add(warTable, holoScreen, bunkerLight);
+    interiorLights.push(bunkerLight);
+    colliders.push({ minX: bx - 3.2, maxX: bx + 3.2, minY: 0, maxY: 1.4, minZ: bz - 1.7, maxZ: bz + 1.7, tag: 'prop' });
+    buildings.push({ x: bx, z: bz, w: bw, d: bd, h: bh, category: 'industrial' });
+
+    // Military Helipad
+    buildHelipad(-302, 0.14, -296);
+
+    getSectorGroup(cx, cz).add(g);
+  };
+  buildFortHorizonMilitaryBase();
+
+  // Pinewood Route Diner (Walk-In Interior at x: -44..-22, z: -408..-386) & Countryside Farms
+  const buildCountrysideDistrict = () => {
+    const g = new THREE.Group();
+    const dx = -33;
+    const dz = -397;
+    const dw = 22;
+    const dd = 22;
+    const dh = 4.6;
+
+    const dinerCream = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.65 });
+    const dinerRed = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45 });
+    const dinerNeon = new THREE.MeshStandardMaterial({ color: 0xf43f5e, emissive: 0xf43f5e, emissiveIntensity: 1.8 });
+    neonMaterials.push(dinerNeon);
+
+    const floor = new THREE.Mesh(new THREE.BoxGeometry(dw, 0.22, dd), concreteMat);
+    floor.position.set(dx, 0.15, dz);
+    const roof = new THREE.Mesh(new THREE.BoxGeometry(dw + 1.6, 0.65, dd + 1.6), dinerRed);
+    roof.position.set(dx, dh, dz);
+    const sign = new THREE.Mesh(new THREE.BoxGeometry(9.5, 0.9, 0.4), dinerNeon);
+    sign.position.set(dx, dh + 0.9, dz + dd * 0.5 + 0.4);
+    g.add(floor, roof, sign);
+
+    const dWalls: Array<[number, number, number, number]> = [
+      [dx, dz - dd * 0.5 + 0.35, dw, 0.7],
+      [dx - dw * 0.5 + 0.35, dz, 0.7, dd],
+      [dx + dw * 0.5 - 0.35, dz, 0.7, dd],
+      [dx - 7.5, dz + dd * 0.5 - 0.35, 7, 0.7],
+      [dx + 7.5, dz + dd * 0.5 - 0.35, 7, 0.7],
+    ];
+    for (const [wx, wz, ww, wd] of dWalls) {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(ww, dh, wd), dinerCream);
+      m.position.set(wx, dh * 0.5, wz);
+      g.add(m);
+      colliders.push({ minX: wx - ww * 0.5, maxX: wx + ww * 0.5, minY: 0, maxY: dh, minZ: wz - wd * 0.5, maxZ: wz + wd * 0.5, tag: 'building' });
+    }
+    const counter = new THREE.Mesh(new THREE.BoxGeometry(10, 1.0, 1.4), dinerRed);
+    counter.position.set(dx, 0.7, dz - 4.5);
+    const dLight = new THREE.PointLight(0xfde68a, 14, 22, 1.4);
+    dLight.position.set(dx, 3.6, dz);
+    g.add(counter, dLight);
+    interiorLights.push(dLight);
+    buildings.push({ x: dx, z: dz, w: dw, d: dd, h: dh, category: 'mall' });
+
+    // Countryside Red Barns & Steel Grain Silos
+    const barnMat = new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.76 });
+    const siloMat = new THREE.MeshStandardMaterial({ color: 0xd4d4d8, metalness: 0.75, roughness: 0.32 });
+    const barns: Array<[number, number]> = [
+      [-155, -455],
+      [35, -445],
+      [-295, -80],
+      [-395, 110],
+    ];
+    for (const [bx, bz] of barns) {
+      const gy = groundHeightAt(bx, bz);
+      const body = new THREE.Mesh(new THREE.BoxGeometry(14, 6.2, 18), barnMat);
+      body.position.set(bx, gy + 3.1, bz);
+      body.castShadow = !isSoftwareGl;
+      const barnRoof = new THREE.Mesh(new THREE.ConeGeometry(12.2, 3.6, 4), railMat);
+      barnRoof.rotation.y = Math.PI / 4;
+      barnRoof.position.set(bx, gy + 8.0, bz);
+      const silo = new THREE.Mesh(new THREE.CylinderGeometry(2.6, 2.6, 12.5, 14), siloMat);
+      silo.position.set(bx + 10.5, gy + 6.25, bz - 4);
+      g.add(body, barnRoof, silo);
+      colliders.push({ minX: bx - 7, maxX: bx + 7, minY: gy, maxY: gy + 8, minZ: bz - 9, maxZ: bz + 9, tag: 'building' });
+      colliders.push({ minX: bx + 7.9, maxX: bx + 13.1, minY: gy, maxY: gy + 12.5, minZ: bz - 6.6, maxZ: bz - 1.4, tag: 'building' });
+      buildings.push({ x: bx, z: bz, w: 14, d: 18, h: 9.5, category: 'residential' });
+    }
+
+    getSectorGroup(dx, dz).add(g);
+  };
+  buildCountrysideDistrict();
+
+  // 12C. Industrial Seaport Cargo Cranes & Instanced Steel Containers (z: 270..430)
+  const buildSeaportAndOuterCityInstancing = () => {
+    const craneMat = new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.45, metalness: 0.45 });
+    for (const cx of [-190, -142, -78, 28]) {
+      const cz = 352;
+      const leg1 = new THREE.Mesh(new THREE.BoxGeometry(1.4, 24, 1.4), craneMat);
+      leg1.position.set(cx - 4, 12, cz);
+      const leg2 = new THREE.Mesh(new THREE.BoxGeometry(1.4, 24, 1.4), craneMat);
+      leg2.position.set(cx + 4, 12, cz);
+      const boom = new THREE.Mesh(new THREE.BoxGeometry(3.2, 2.2, 34), craneMat);
+      boom.position.set(cx, 23.5, cz + 4);
+      getSectorGroup(cx, cz).add(leg1, leg2, boom);
+      colliders.push({ minX: cx - 5, maxX: cx + 5, minY: 0, maxY: 24, minZ: cz - 2, maxZ: cz + 2, tag: 'building' });
+    }
+
+    // 1,150+ GPU-Instanced Outer Metro, Commercial, Residential & Industrial Buildings
+    interface InstBuildingSpec {
+      x: number;
+      z: number;
+      w: number;
+      d: number;
+      h: number;
+      colorHex: number;
+      cat: BuildingFootprint['category'];
+    }
+    const instSpecs: InstBuildingSpec[] = [];
+    const metroPalette = [0x64748b, 0x475569, 0x94a3b8, 0x78716c, 0x3b82f6, 0x0f766e, 0xd97706, 0xe2e8f0];
+    const subPalette = [0xfef3c7, 0xe2e8f0, 0xfde6d8, 0xd9eef2, 0xe7e1d8];
+
+    const isClearLot = (lx: number, lz: number, lw: number, ld: number): boolean => {
+      const hx = lw * 0.5 + 2.2;
+      const hz = ld * 0.5 + 2.2;
+      // Avoid East Beach & Ocean
+      if (lx + hx > 82) return false;
+      // Avoid Coastal Canal
+      if (lz + hz > CANAL_Z_MIN - 4 && lz - hz < CANAL_Z_MAX + 4) return false;
+      // Avoid Roads
+      for (const rx of ROAD_CENTERS_X) {
+        if (Math.abs(lx - rx) < hx + ROAD_HALF_WIDTH + 1.5) return false;
+      }
+      for (const rz of ROAD_CENTERS_Z) {
+        if (Math.abs(lz - rz) < hz + ROAD_HALF_WIDTH + 1.5) return false;
+      }
+      // Avoid Airport Runway & Concourse
+      if (lx + hx > -226 && lx - hx < -120 && lz + hz > 28 && lz - hz < 228) return false;
+      // Avoid Fort Horizon Military Base
+      if (lx + hx > -445 && lx - hx < -255 && lz + hz > -445 && lz - hz < -248) return false;
+      // Avoid Core Downtown / Bayfront / Galleria / Hospital / Estates hero zone
+      if (lx > -115 && lx < 85 && lz > -120 && lz < 240) return false;
+      // Avoid Mountain Ridge & Tunnel corridor
+      if (Math.abs(lx) < 18) return false;
+      if (lz > -328 && lz < -170 && lx > -245 && lx < 85) return false;
+      // Avoid Countryside Diner
+      if (Math.abs(lx + 33) < 24 && Math.abs(lz + 397) < 24) return false;
+      return true;
+    };
+
+    // Grid generator across Westgate, North Midtown/Coral Extension, Seaport Industrial, South Bay Estates, and Rural Villages
+    let seed = 1337;
+    const nextRand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+
+    for (let gx = -425; gx <= 68; gx += 13) {
+      for (let gz = -570; gz <= 575; gz += 13) {
+        const jx = gx + (nextRand() - 0.5) * 3.2;
+        const jz = gz + (nextRand() - 0.5) * 3.2;
+        const isIndustrial = jz >= 252 && jz <= 448 && jx >= -245 && jx <= 75;
+        const isRural = jz < -330 || jx < -252 || jz > 465;
+        const w = isRural ? 7 + nextRand() * 3.8 : isIndustrial ? 9 + nextRand() * 3.5 : 8.5 + nextRand() * 3.5;
+        const d = isRural ? 7 + nextRand() * 3.8 : isIndustrial ? 9 + nextRand() * 3.5 : 8.5 + nextRand() * 3.5;
+
+        if (!isClearLot(jx, jz, w, d)) continue;
+        // Skip random lots in rural areas so countryside stays scenic and green
+        if (isRural && nextRand() < 0.78) continue;
+
+        const h = isRural
+          ? 4.2 + nextRand() * 4.5
+          : isIndustrial
+            ? 6.5 + nextRand() * 11
+            : 14 + nextRand() * 46;
+        const cat: BuildingFootprint['category'] = isRural
+          ? 'residential'
+          : isIndustrial
+            ? 'industrial'
+            : h > 24
+              ? 'skyscraper'
+              : 'residential';
+        const colorHex =
+          isRural || cat === 'residential'
+            ? subPalette[Math.floor(nextRand() * subPalette.length)]
+            : metroPalette[Math.floor(nextRand() * metroPalette.length)];
+        instSpecs.push({ x: jx, z: jz, w, d, h, colorHex, cat });
+        if (instSpecs.length >= 1220) break;
+      }
+      if (instSpecs.length >= 1220) break;
+    }
+
+    if (instSpecs.length > 0) {
+      const unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+      unitBoxGeo.translate(0, 0.5, 0);
+      const instBodyMat = new THREE.MeshStandardMaterial({
+        map: textures.buildingWindowMap,
+        normalMap: textures.buildingWindowNormal,
+        emissive: 0xffffff,
+        emissiveMap: textures.buildingWindowEmissive,
+        emissiveIntensity: 0.35,
+        roughness: 0.45,
+        metalness: 0.25,
+      });
+      windowEmissiveMaterials.push(instBodyMat);
+
+      const instPodiumMat = new THREE.MeshStandardMaterial({
+        map: textures.buildingStoneMap,
+        color: 0xcbd5e1,
+        roughness: 0.6,
+        metalness: 0.14,
+      });
+
+      // Bucket outer instanced buildings into 160m streaming sectors for aggressive frustum & distance culling
+      const specBuckets = new Map<string, InstBuildingSpec[]>();
+      for (let i = 0; i < instSpecs.length; i++) {
+        const b = instSpecs[i];
+        const key = `${Math.floor(b.x / SECTOR_SIZE)}_${Math.floor(b.z / SECTOR_SIZE)}`;
+        let bucket = specBuckets.get(key);
+        if (!bucket) {
+          bucket = [];
+          specBuckets.set(key, bucket);
+        }
+        bucket.push(b);
+      }
+
+      const tmpCol = new THREE.Color();
+      specBuckets.forEach((items) => {
+        const secGroup = getSectorGroup(items[0].x, items[0].z);
+        const bodyInst = new THREE.InstancedMesh(unitBoxGeo, instBodyMat, items.length);
+        const roofInst = new THREE.InstancedMesh(unitBoxGeo, instPodiumMat, items.length);
+        bodyInst.castShadow = !isSoftwareGl;
+        bodyInst.receiveShadow = !isSoftwareGl;
+        outerShadowObjects.push(bodyInst);
+
+        for (let idx = 0; idx < items.length; idx++) {
+          const b = items[idx];
+          const gy = groundHeightAt(b.x, b.z);
+          dummy.position.set(b.x, gy, b.z);
+          dummy.rotation.set(0, 0, 0);
+          dummy.scale.set(b.w, b.h, b.d);
+          dummy.updateMatrix();
+          bodyInst.setMatrixAt(idx, dummy.matrix);
+          tmpCol.setHex(b.colorHex);
+          bodyInst.setColorAt(idx, tmpCol);
+
+          dummy.position.set(b.x, gy + b.h, b.z);
+          dummy.scale.set(b.w * 0.84, 1.0, b.d * 0.84);
+          dummy.updateMatrix();
+          roofInst.setMatrixAt(idx, dummy.matrix);
+
+          colliders.push({
+            minX: b.x - b.w * 0.5,
+            maxX: b.x + b.w * 0.5,
+            minY: gy,
+            maxY: gy + b.h + 1.0,
+            minZ: b.z - b.d * 0.5,
+            maxZ: b.z + b.d * 0.5,
+            tag: 'building',
+          });
+          buildings.push({ x: b.x, z: b.z, w: b.w, d: b.d, h: b.h, category: b.cat });
+        }
+
+        bodyInst.instanceMatrix.needsUpdate = true;
+        if (bodyInst.instanceColor) bodyInst.instanceColor.needsUpdate = true;
+        bodyInst.computeBoundingSphere();
+        roofInst.instanceMatrix.needsUpdate = true;
+        roofInst.computeBoundingSphere();
+        secGroup.add(bodyInst, roofInst);
+      });
+    }
+  };
+  buildSeaportAndOuterCityInstancing();
 
   // Instanced Cobra-Head Street Lamps
   const lampPositions: Array<[number, number]> = [];
@@ -1900,7 +2414,7 @@ export function createCityWorld(
   rLightInst.computeBoundingSphere();
   root.add(rLightInst);
 
-  // 13. Dynamic Physics Props (Crates & Cones)
+  // 13. Dynamic Physics Props (Crates, Cones, and Explosive Fuel Barrels)
   const crateGeo = new THREE.BoxGeometry(0.95, 0.95, 0.95);
   const crateMat = new THREE.MeshStandardMaterial({ map: textures.crateMap, roughness: 0.78 });
   const crateTrimGeo = new THREE.BoxGeometry(1.0, 0.14, 1.0);
@@ -1946,6 +2460,64 @@ export function createCityWorld(
     });
   }
 
+  // Explosive Fuel Barrels (shoot or strike to detonate!)
+  const barrelBodyGeo = new THREE.CylinderGeometry(0.36, 0.36, 1.05, 14);
+  const barrelBandGeo = new THREE.CylinderGeometry(0.375, 0.375, 0.14, 14);
+  const barrelRedMat = new THREE.MeshStandardMaterial({
+    color: 0xdc2626,
+    roughness: 0.38,
+    metalness: 0.55,
+  });
+  const barrelBandMat = new THREE.MeshStandardMaterial({
+    color: 0xfacc15,
+    roughness: 0.42,
+    metalness: 0.4,
+  });
+  const barrelSpots: Array<[number, number]> = [
+    [14, 24],
+    [15.4, 24.4],
+    [-15, 30],
+    [66, -34],
+    [-165, 76],
+    [-167, 77.2],
+    [-150, 94],
+    [-316, -290],
+    [-318, -288.5],
+    [-376, -385],
+    [-378, -386.5],
+    [-330, -340],
+    [-142, 336],
+    [-140.5, 337.5],
+    [22, 336],
+    [-35, -178],
+  ];
+  for (const [bx, bz] of barrelSpots) {
+    const bGroup = new THREE.Group();
+    const drum = new THREE.Mesh(barrelBodyGeo, barrelRedMat.clone());
+    drum.castShadow = !isSoftwareGl;
+    const band = new THREE.Mesh(barrelBandGeo, barrelBandMat);
+    band.position.y = 0.12;
+    bGroup.add(drum, band);
+    const gy = groundHeightAt(bx, bz) + 0.525;
+    bGroup.position.set(bx, gy, bz);
+    root.add(bGroup);
+    dynamicProps.push({
+      id: propId++,
+      mesh: bGroup,
+      position: new THREE.Vector3(bx, gy, bz),
+      velocity: new THREE.Vector3(),
+      angularVelocity: new THREE.Vector3(),
+      radius: 0.42,
+      halfHeight: 0.525,
+      mass: 1.4,
+      sleeping: true,
+      hitFlash: 0,
+      explosive: true,
+      exploded: false,
+      health: 35,
+    });
+  }
+
   const coneOrangeMat = new THREE.MeshStandardMaterial({ color: 0xff5a1f, roughness: 0.45 });
   const coneWhiteMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, emissive: 0x334155 });
   const coneSpots: Array<[number, number]> = [
@@ -1982,7 +2554,7 @@ export function createCityWorld(
     });
   }
 
-  // 14. Cash Pickups across all landmarks & interiors
+  // 14. Pickups (Cash, Ammo Crates & Medkits across all districts & interiors)
   const cashGreenMat = new THREE.MeshStandardMaterial({
     color: 0x22c55e,
     emissive: 0x15803d,
@@ -1996,30 +2568,72 @@ export function createCityWorld(
     opacity: 0.55,
     side: THREE.DoubleSide,
   });
+  const ammoMat = new THREE.MeshStandardMaterial({
+    color: 0xf59e0b,
+    emissive: 0xd97706,
+    emissiveIntensity: 0.55,
+    roughness: 0.35,
+    metalness: 0.45,
+  });
+  const healthWhiteMat = new THREE.MeshStandardMaterial({
+    color: 0xf8fafc,
+    emissive: 0xef4444,
+    emissiveIntensity: 0.35,
+    roughness: 0.3,
+  });
 
-  const pickupSpots: Array<[number, number, number]> = [
-    [12, 10, 250],
-    [-26, 38, 500],
-    [76, 0, 750], // Ocean Crown Hotel Lobby
-    [-36, 17, 600], // Vice Mart
-    [-30, 88, 900], // Vice Galleria Shopping Mall
-    [-166, 61, 800], // Airport Hangar 01
-    [-195, 155, 850], // Vice Intl Terminal Concourse!
-    [-30, -24, 400], // Bayfront Park Fountain
-    [116, -16, 450], // Ocean Pier
-    [104, 15, 400], // Vice Beach
-    [-46, -235, 1200], // Emerald Summit Mountain Overlook
-    [0, 192, 650], // Starfish Estates
+  const pickupSpots: Array<[number, number, number, 'cash' | 'ammo' | 'health']> = [
+    [12, 10, 250, 'cash'],
+    [-26, 38, 500, 'cash'],
+    [76, 0, 750, 'cash'],
+    [-36, 17, 600, 'cash'],
+    [-30, 88, 900, 'cash'],
+    [-166, 61, 800, 'cash'],
+    [-195, 155, 850, 'cash'],
+    [-30, -24, 400, 'cash'],
+    [116, -16, 450, 'cash'],
+    [104, 15, 400, 'cash'],
+    [-46, -235, 1200, 'cash'],
+    [0, 192, 650, 'cash'],
+    [-350, -330, 1500, 'cash'],
+    [-33, -395, 550, 'cash'],
+    // Ammo Crates
+    [9.5, 18, 1, 'ammo'],
+    [-34, -22, 1, 'ammo'],
+    [-162, 64, 1, 'ammo'],
+    [-344, -335, 1, 'ammo'],
+    [-312, -295, 1, 'ammo'],
+    [-125, 332, 1, 'ammo'],
+    [0, -246, 1, 'ammo'],
+    // Medkits
+    [22, 66, 50, 'health'],
+    [74, 4, 50, 'health'],
+    [-356, -335, 50, 'health'],
+    [-33, -400, 50, 'health'],
   ];
 
-  pickupSpots.forEach(([px, pz, amt], idx) => {
+  pickupSpots.forEach(([px, pz, amt, kind], idx) => {
     const group = new THREE.Group();
-    const stack = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.25, 0.34), cashGreenMat);
-    const band = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.27, 0.36), cashBandMat);
-    const ring = new THREE.Mesh(new THREE.RingGeometry(0.45, 0.55, 20), cashRingMat);
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.y = -0.35;
-    group.add(stack, band, ring);
+    if (kind === 'ammo') {
+      const box = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.38, 0.44), ammoMat);
+      const band = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.4, 0.46), cashBandMat);
+      const ring = new THREE.Mesh(new THREE.RingGeometry(0.45, 0.55, 20), cashRingMat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.y = -0.35;
+      group.add(box, band, ring);
+    } else if (kind === 'health') {
+      const kit = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.36, 0.44), healthWhiteMat);
+      const cross1 = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.38, 0.1), barrelRedMat);
+      const cross2 = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.38, 0.32), barrelRedMat);
+      group.add(kit, cross1, cross2);
+    } else {
+      const stack = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.25, 0.34), cashGreenMat);
+      const band = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.27, 0.36), cashBandMat);
+      const ring = new THREE.Mesh(new THREE.RingGeometry(0.45, 0.55, 20), cashRingMat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.y = -0.35;
+      group.add(stack, band, ring);
+    }
 
     let baseY = groundHeightAt(px, pz);
     for (const s of walkableSurfaces) {
@@ -2033,6 +2647,7 @@ export function createCityWorld(
     root.add(group);
     pickups.push({
       id: idx + 1,
+      kind,
       mesh: group,
       position: pos,
       amount: amt,
@@ -2041,22 +2656,41 @@ export function createCityWorld(
     });
   });
 
-  // 15. Sector Streaming + THREE.LOD Distance Updater
-  const updateStreaming = (camera: THREE.Camera, focusPos: THREE.Vector3) => {
-    const streamRadiusSq = 500 * 500;
+  const spatialGrid = new SpatialColliderIndex(colliders);
+
+  // 15. Sector Streaming + Interior Light Culling + THREE.LOD Distance Updater
+  const _lightWorld = new THREE.Vector3();
+  const updateStreaming = (camera: THREE.Camera, focusPos: THREE.Vector3, streamRadius = 560) => {
+    const paddedR = streamRadius + SECTOR_SIZE * 0.72;
+    const streamRadiusSq = paddedR * paddedR;
     sectors.forEach((sec) => {
       const dx = sec.cx - focusPos.x;
       const dz = sec.cz - focusPos.z;
       sec.group.visible = dx * dx + dz * dz <= streamRadiusSq;
     });
+    const lightRadiusSq = Math.min(115, streamRadius * 0.35) ** 2;
+    for (let i = 0; i < interiorLights.length; i++) {
+      const light = interiorLights[i];
+      light.getWorldPosition(_lightWorld);
+      const dx = _lightWorld.x - focusPos.x;
+      const dz = _lightWorld.z - focusPos.z;
+      light.visible = dx * dx + dz * dz <= lightRadiusSq;
+    }
     for (let i = 0; i < lodNodes.length; i++) {
       lodNodes[i].update(camera);
+    }
+  };
+
+  const setOuterShadowsEnabled = (enabled: boolean) => {
+    for (let i = 0; i < outerShadowObjects.length; i++) {
+      outerShadowObjects[i].castShadow = enabled && !isSoftwareGl;
     }
   };
 
   return {
     root,
     colliders,
+    spatialGrid,
     walkableSurfaces,
     dynamicProps,
     pickups,
@@ -2074,5 +2708,6 @@ export function createCityWorld(
     getInteriorAt,
     getSurfaceAt,
     updateStreaming,
+    setOuterShadowsEnabled,
   };
 }

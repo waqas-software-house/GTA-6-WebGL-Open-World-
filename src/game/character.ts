@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { ProceduralTextureSet } from './textures';
-import { FacialExpression } from './types';
+import { FacialExpression, WeaponId } from './types';
 
 export interface CharacterRig {
   root: THREE.Group;
@@ -23,6 +23,7 @@ export interface CharacterRig {
   rightKnee: THREE.Group;
   leftFist: THREE.Object3D;
   rightFist: THREE.Object3D;
+  weaponMount: THREE.Group;
   contactShadow: THREE.Mesh;
 }
 
@@ -41,6 +42,18 @@ export interface CharacterAnimState {
   dodgeDuration: number;
   blockBlend: number;
   strikeHitTriggered: boolean;
+  equippedWeapon: WeaponId;
+  aiming: boolean;
+  aimBlend: number;
+  aimPitch: number;
+  recoilTimer: number;
+  recoilKick: number;
+  reloadTimer: number;
+  reloadDuration: number;
+  swingTimer: number;
+  swingDuration: number;
+  meleeSwingTimer: number;
+  meleeSwingDuration: number;
   blinkTimer: number;
   blinkDuration: number;
   expression: FacialExpression;
@@ -155,11 +168,25 @@ export function createCharacterRig(
     hairColor?: number;
     hasSunglasses?: boolean;
     isPolice?: boolean;
+    isMilitary?: boolean;
+    isMedic?: boolean;
   },
 ): CharacterRig {
   const geos = getSharedCharacterGeos();
-  const shirtHex = options?.isPolice ? 0x1e3a8a : (options?.shirtColor ?? 0xf43f5e);
-  const pantsHex = options?.isPolice ? 0x0f172a : (options?.pantsColor ?? 0x1e293b);
+  const shirtHex = options?.isPolice
+    ? 0x1e3a8a
+    : options?.isMilitary
+      ? 0x3f4d36
+      : options?.isMedic
+        ? 0xf8fafc
+        : (options?.shirtColor ?? 0xf43f5e);
+  const pantsHex = options?.isPolice
+    ? 0x0f172a
+    : options?.isMilitary
+      ? 0x2d3726
+      : options?.isMedic
+        ? 0xdc2626
+        : (options?.pantsColor ?? 0x1e293b);
   const skinHex = options?.skinColor ?? 0xd89f78;
   const hairHex = options?.hairColor ?? 0x1f1916;
   const hasSunglasses = options?.hasSunglasses ?? false;
@@ -398,6 +425,11 @@ export function createCharacterRig(
   const leftArm = buildArm(-1);
   const rightArm = buildArm(1);
 
+  // Weapon grip socket anchored right inside the right hand
+  const weaponMount = new THREE.Group();
+  weaponMount.position.set(0, -0.258, 0.028);
+  rightArm.elbow.add(weaponMount);
+
   // Articulated Legs
   const buildLeg = (side: -1 | 1) => {
     const hip = new THREE.Group();
@@ -450,6 +482,7 @@ export function createCharacterRig(
     rightKnee: rightLeg.knee,
     leftFist: leftArm.fist,
     rightFist: rightArm.fist,
+    weaponMount,
     contactShadow,
   };
 }
@@ -470,6 +503,18 @@ export function createAnimState(): CharacterAnimState {
     dodgeDuration: 0.42,
     blockBlend: 0,
     strikeHitTriggered: false,
+    equippedWeapon: 'unarmed',
+    aiming: false,
+    aimBlend: 0,
+    aimPitch: 0,
+    recoilTimer: 0,
+    recoilKick: 0,
+    reloadTimer: 0,
+    reloadDuration: 1.0,
+    swingTimer: 0,
+    swingDuration: 0.42,
+    meleeSwingTimer: 0,
+    meleeSwingDuration: 0.42,
     blinkTimer: 2.5,
     blinkDuration: 0,
     expression: 'neutral',
@@ -539,14 +584,32 @@ export function updateCharacterAnimation(
 ): void {
   const dampFactor = 1 - Math.exp(-15 * dt);
 
-  if (anim.punchTimer > 0 || anim.kickTimer > 0) {
+  const hasFirearmForStance =
+    anim.equippedWeapon === 'pistol' ||
+    anim.equippedWeapon === 'rifle' ||
+    anim.equippedWeapon === 'shotgun' ||
+    anim.equippedWeapon === 'sniper';
+  const targetAim = anim.aiming && hasFirearmForStance ? 1 : 0;
+  anim.aimBlend = THREE.MathUtils.lerp(anim.aimBlend, targetAim, 1 - Math.exp(-16 * dt));
+
+  if (anim.recoilTimer > 0) {
+    anim.recoilTimer = Math.max(0, anim.recoilTimer - dt);
+    anim.recoilKick = Math.max(anim.recoilKick, anim.recoilTimer / 0.14);
+  }
+
+  if (anim.punchTimer > 0 || anim.kickTimer > 0 || anim.meleeSwingTimer > 0 || anim.swingTimer > 0) {
     anim.expression = 'fierce';
-  } else if (isSprinting || isBlocking) {
+  } else if (isSprinting || isBlocking || anim.aimBlend > 0.3) {
     anim.expression = 'focus';
   } else {
     anim.expression = 'neutral';
   }
   updateFacialExpression(rig, anim, dt);
+
+  anim.recoilKick = THREE.MathUtils.lerp(anim.recoilKick, 0, 1 - Math.exp(-18 * dt));
+  if (anim.reloadTimer > 0) {
+    anim.reloadTimer = Math.max(0, anim.reloadTimer - dt);
+  }
 
   const targetAir = isGrounded ? 0 : 1;
   anim.airBlend = THREE.MathUtils.lerp(anim.airBlend, targetAir, 1 - Math.exp(-16 * dt));
@@ -588,8 +651,8 @@ export function updateCharacterAnimation(
   let torsoRotX =
     0.05 * moveFactor + anim.sprintBlend * 0.25 * moveFactor + anim.landSquash * 0.18;
   let torsoRotY = -s * 0.1 * moveFactor;
-  const headRotX = -torsoRotX * 0.45 + Math.sin(elapsed * 2.1) * 0.025;
-  const headRotY = Math.sin(elapsed * 0.75) * 0.08 * (1 - moveFactor);
+  let headRotX = -torsoRotX * 0.45 + Math.sin(elapsed * 2.1) * 0.025;
+  const headRotY = Math.sin(elapsed * 0.75) * 0.08 * (1 - moveFactor) * (1 - anim.aimBlend);
   let bodyRotX = 0;
 
   let lHipX = s * swingAmp;
@@ -613,6 +676,26 @@ export function updateCharacterAnimation(
     rElbX = -0.18;
   }
 
+  // Natural carry posture for firearms/bat when not actively aiming
+  const hasFirearm =
+    anim.equippedWeapon === 'pistol' ||
+    anim.equippedWeapon === 'rifle' ||
+    anim.equippedWeapon === 'shotgun' ||
+    anim.equippedWeapon === 'sniper';
+  const isLongGun =
+    anim.equippedWeapon === 'rifle' ||
+    anim.equippedWeapon === 'shotgun' ||
+    anim.equippedWeapon === 'sniper';
+
+  if (isLongGun && anim.aimBlend < 0.25 && anim.reloadTimer <= 0) {
+    rShX = THREE.MathUtils.lerp(rShX, -0.45, 0.75);
+    rElbX = THREE.MathUtils.lerp(rElbX, -0.75, 0.75);
+    rShZ = 0.22;
+    lShX = THREE.MathUtils.lerp(lShX, -0.58, 0.65);
+    lElbX = THREE.MathUtils.lerp(lElbX, -0.92, 0.65);
+    lShZ = -0.34;
+  }
+
   if (anim.airBlend > 0.02) {
     const rise = THREE.MathUtils.clamp(verticalVelocity / 8, -1, 1);
     const ab = anim.airBlend;
@@ -625,6 +708,54 @@ export function updateCharacterAnimation(
     lShZ = THREE.MathUtils.lerp(lShZ, -0.32, ab);
     rShZ = THREE.MathUtils.lerp(rShZ, 0.32, ab);
     torsoRotX = THREE.MathUtils.lerp(torsoRotX, rise > 0 ? -0.08 : 0.16, ab);
+  }
+
+  // Firearm Aiming & Shooting Recoil Kinematics
+  if (hasFirearm && anim.aimBlend > 0.02 && anim.reloadTimer <= 0) {
+    const ab = anim.aimBlend;
+    const pitchBias = THREE.MathUtils.clamp(anim.aimPitch, -0.65, 0.75);
+    const recoilUp = anim.recoilKick * 0.42;
+
+    if (isLongGun) {
+      // Two-handed tactical rifle / shotgun / sniper hold
+      torsoRotY = THREE.MathUtils.lerp(torsoRotY, -0.28, ab);
+      torsoRotX = THREE.MathUtils.lerp(torsoRotX, 0.08 + pitchBias * 0.28 - recoilUp * 0.2, ab);
+      headRotX = THREE.MathUtils.lerp(headRotX, -pitchBias * 0.35, ab);
+
+      rShX = THREE.MathUtils.lerp(rShX, -1.46 - pitchBias * 0.65 - recoilUp, ab);
+      rElbX = THREE.MathUtils.lerp(rElbX, -0.18 + recoilUp * 0.45, ab);
+      rShZ = THREE.MathUtils.lerp(rShZ, 0.14, ab);
+
+      lShX = THREE.MathUtils.lerp(lShX, -1.32 - pitchBias * 0.6 - recoilUp * 0.7, ab);
+      lElbX = THREE.MathUtils.lerp(lElbX, -0.68, ab);
+      lShZ = THREE.MathUtils.lerp(lShZ, -0.36, ab);
+    } else {
+      // Tactical pistol stance (aim straight down barrel)
+      torsoRotY = THREE.MathUtils.lerp(torsoRotY, -0.18, ab);
+      torsoRotX = THREE.MathUtils.lerp(torsoRotX, 0.05 + pitchBias * 0.22 - recoilUp * 0.15, ab);
+      headRotX = THREE.MathUtils.lerp(headRotX, -pitchBias * 0.3, ab);
+
+      rShX = THREE.MathUtils.lerp(rShX, -1.52 - pitchBias * 0.72 - recoilUp * 1.15, ab);
+      rElbX = THREE.MathUtils.lerp(rElbX, -0.05 + recoilUp * 0.35, ab);
+      rShZ = THREE.MathUtils.lerp(rShZ, 0.08, ab);
+
+      lShX = THREE.MathUtils.lerp(lShX, -1.34 - pitchBias * 0.62 - recoilUp * 0.7, ab);
+      lElbX = THREE.MathUtils.lerp(lElbX, -0.58, ab);
+      lShZ = THREE.MathUtils.lerp(lShZ, -0.38, ab);
+    }
+  }
+
+  // Reloading Animation (magazine swap at chest)
+  if (anim.reloadTimer > 0) {
+    const p = 1 - anim.reloadTimer / Math.max(0.1, anim.reloadDuration);
+    const dip = Math.sin(p * Math.PI);
+    torsoRotX = THREE.MathUtils.lerp(torsoRotX, 0.18 * dip, 0.85);
+    rShX = THREE.MathUtils.lerp(rShX, -0.82, 0.9);
+    rElbX = THREE.MathUtils.lerp(rElbX, -0.95, 0.9);
+    rShZ = 0.32;
+    lShX = THREE.MathUtils.lerp(lShX, -0.95 - dip * 0.35, 0.9);
+    lElbX = THREE.MathUtils.lerp(lElbX, -1.35 + Math.sin(p * Math.PI * 2) * 0.3, 0.9);
+    lShZ = -0.35;
   }
 
   if (anim.blockBlend > 0.02) {
@@ -649,6 +780,21 @@ export function updateCharacterAnimation(
     rKneeX = 1.8;
     lShX = -1.1;
     rShX = -1.1;
+  }
+
+  if (anim.swingTimer > 0 || anim.meleeSwingTimer > 0) {
+    if (anim.swingTimer > 0) anim.swingTimer = Math.max(0, anim.swingTimer - dt);
+    if (anim.meleeSwingTimer > 0) anim.meleeSwingTimer = Math.max(0, anim.meleeSwingTimer - dt);
+    const activeTimer = anim.swingTimer > 0 ? anim.swingTimer : anim.meleeSwingTimer;
+    const activeDur = anim.swingTimer > 0 ? anim.swingDuration : anim.meleeSwingDuration;
+    const p = 1 - activeTimer / Math.max(0.1, activeDur);
+    const windup = p < 0.3 ? p / 0.3 : 1;
+    const cleave = p < 0.3 ? 0 : Math.sin(((p - 0.3) / 0.7) * Math.PI);
+    torsoRotY = THREE.MathUtils.lerp(torsoRotY, -0.65 * windup + 1.45 * cleave, 0.9);
+    torsoRotX = THREE.MathUtils.lerp(torsoRotX, 0.22 * cleave, 0.9);
+    rShX = THREE.MathUtils.lerp(rShX, -1.65 + cleave * 0.55, 0.92);
+    rElbX = THREE.MathUtils.lerp(rElbX, -0.35 + cleave * 0.25, 0.92);
+    rShZ = THREE.MathUtils.lerp(rShZ, -0.85 * windup + 1.25 * cleave, 0.92);
   }
 
   if (anim.kickTimer > 0) {

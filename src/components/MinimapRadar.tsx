@@ -1,14 +1,15 @@
 import { useEffect, useRef } from 'react';
+import { BuildingFootprint } from '../game/city';
 import {
   BRIDGE_CENTERS_X,
-  BuildingFootprint,
   CANAL_Z_MAX,
   CANAL_Z_MIN,
   ROAD_CENTERS_X,
   ROAD_CENTERS_Z,
   ROAD_HALF_WIDTH,
-} from '../game/city';
-import { mountainRoadCenterX } from '../game/terrain';
+  TUNNEL_MAX_Z,
+  TUNNEL_MIN_Z,
+} from '../game/terrain';
 import { HudSnapshot } from '../game/types';
 
 interface MinimapRadarProps {
@@ -19,8 +20,8 @@ interface MinimapRadarProps {
 
 export function MinimapRadar({ hud, buildings, compact = false }: MinimapRadarProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const w = compact ? 118 : 152;
-  const h = compact ? 84 : 106;
+  const w = compact ? 118 : 156;
+  const h = compact ? 84 : 110;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -37,78 +38,110 @@ export function MinimapRadar({ hud, buildings, compact = false }: MinimapRadarPr
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    ctx.fillStyle = '#141b18';
+    // Countryside / base ground
+    ctx.fillStyle = '#151c17';
     ctx.fillRect(0, 0, w, h);
 
-    const scale = compact ? 0.62 : 0.78;
+    const scale = compact ? 0.56 : 0.7;
     const cx = w * 0.5;
     const cy = h * 0.5;
+    const cullRadiusWorld = Math.hypot(w, h) / scale + 45;
+    const cullRadiusSq = cullRadiusWorld * cullRadiusWorld;
 
     ctx.save();
     ctx.translate(cx, cy);
     ctx.rotate(hud.cameraYaw);
     ctx.translate(-hud.playerX * scale, -hud.playerZ * scale);
 
+    // Beachfront & Ocean
     ctx.fillStyle = '#a88c66';
-    ctx.fillRect(84 * scale, -320 * scale, 42 * scale, 660 * scale);
+    ctx.fillRect(84 * scale, -650 * scale, 42 * scale, 1280 * scale);
     ctx.fillStyle = '#0e5874';
-    ctx.fillRect(122 * scale, -320 * scale, 260 * scale, 660 * scale);
+    ctx.fillRect(122 * scale, -650 * scale, 300 * scale, 1280 * scale);
 
+    // Ocean Pier
     ctx.fillStyle = '#7b5b3e';
     ctx.fillRect(91 * scale, -20 * scale, 47 * scale, 8 * scale);
 
-    ctx.fillStyle = '#242731';
-    ctx.fillRect(-225 * scale, 32 * scale, 103 * scale, 193 * scale);
-    ctx.fillStyle = '#3b4050';
-    ctx.fillRect(-154 * scale, 41 * scale, 24 * scale, 174 * scale);
-
-    ctx.fillStyle = '#222631';
-    ctx.fillRect(-120 * scale, -120 * scale, 204 * scale, 238 * scale);
-    ctx.fillStyle = '#222e26';
-    ctx.fillRect(-120 * scale, 146 * scale, 204 * scale, 96 * scale);
-
+    // Seaport Freight Docks
+    ctx.fillStyle = '#242934';
+    ctx.fillRect(-390 * scale, 225 * scale, 165 * scale, 290 * scale);
     ctx.fillStyle = '#0e5874';
-    ctx.fillRect(-122 * scale, CANAL_Z_MIN * scale, 246 * scale, (CANAL_Z_MAX - CANAL_Z_MIN) * scale);
+    ctx.fillRect(-460 * scale, 290 * scale, 72 * scale, 260 * scale);
 
+    // Vice Intl Airport & Runway
+    ctx.fillStyle = '#242731';
+    ctx.fillRect(-238 * scale, 28 * scale, 118 * scale, 200 * scale);
+    ctx.fillStyle = '#3b4050';
+    ctx.fillRect(-158 * scale, 38 * scale, 26 * scale, 180 * scale);
+
+    // Fort Horizon Military Base (Restricted Compound)
+    ctx.fillStyle = '#242b21';
+    ctx.fillRect(-435 * scale, -435 * scale, 170 * scale, 180 * scale);
+    ctx.strokeStyle = '#65a30d';
+    ctx.lineWidth = 1.4;
+    ctx.strokeRect(-435 * scale, -435 * scale, 170 * scale, 180 * scale);
+
+    // Metro Downtown & Outer Urban Pavements
+    ctx.fillStyle = '#20242e';
+    ctx.fillRect(-355 * scale, -135 * scale, 440 * scale, 255 * scale);
+    ctx.fillRect(-355 * scale, 146 * scale, 440 * scale, 345 * scale);
+
+    // Starfish Estates Canal
+    ctx.fillStyle = '#0e5874';
+    ctx.fillRect(-360 * scale, CANAL_Z_MIN * scale, 486 * scale, (CANAL_Z_MAX - CANAL_Z_MIN) * scale);
+
+    // Metropolitan Road Grid & Outer Highways
     ctx.fillStyle = '#3b3f4d';
     for (const rx of ROAD_CENTERS_X) {
       ctx.fillRect(
         (rx - ROAD_HALF_WIDTH) * scale,
-        -122 * scale,
+        -560 * scale,
         ROAD_HALF_WIDTH * 2 * scale,
-        366 * scale,
+        1060 * scale,
       );
     }
     for (const rz of ROAD_CENTERS_Z) {
       ctx.fillRect(
-        -122 * scale,
+        -420 * scale,
         (rz - ROAD_HALF_WIDTH) * scale,
-        206 * scale,
+        504 * scale,
         ROAD_HALF_WIDTH * 2 * scale,
       );
     }
 
+    // Bridges across Canal
     ctx.fillStyle = '#64748b';
     for (const bx of BRIDGE_CENTERS_X) {
       ctx.fillRect((bx - ROAD_HALF_WIDTH - 1) * scale, 108 * scale, (ROAD_HALF_WIDTH * 2 + 2) * scale, 48 * scale);
     }
 
-    ctx.strokeStyle = '#475569';
-    ctx.lineWidth = 7 * scale;
+    // Emerald Mountain Highway Tunnel (dashed underground segment along x=0)
+    ctx.save();
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = ROAD_HALF_WIDTH * 1.4 * scale;
+    ctx.setLineDash([4, 3]);
     ctx.beginPath();
-    for (let mz = -118; mz >= -236; mz -= 12) {
-      const mx = mountainRoadCenterX(mz) * scale;
-      const my = mz * scale;
-      if (mz === -118) ctx.moveTo(mx, my);
-      else ctx.lineTo(mx, my);
-    }
+    ctx.moveTo(0, TUNNEL_MIN_Z * scale);
+    ctx.lineTo(0, TUNNEL_MAX_Z * scale);
     ctx.stroke();
+    ctx.restore();
 
+    // Distance-culled Buildings (handles 1,250+ footprints at <0.2ms)
+    const px = hud.playerX;
+    const pz = hud.playerZ;
     for (let i = 0; i < buildings.length; i++) {
       const b = buildings[i];
       if (b.category === 'bridge') continue;
+      const dx = b.x - px;
+      const dz = b.z - pz;
+      if (dx * dx + dz * dz > cullRadiusSq) continue;
+
       if (b.category === 'park' || b.isPark) ctx.fillStyle = '#2f5e36';
       else if (b.category === 'airport' || b.isAirport) ctx.fillStyle = '#3a4152';
+      else if (b.category === 'military') ctx.fillStyle = '#4d5d3c';
+      else if (b.category === 'industrial') ctx.fillStyle = '#4b5563';
+      else if (b.category === 'rural') ctx.fillStyle = '#7c5338';
       else if (b.category === 'hospital') ctx.fillStyle = '#cbd5e1';
       else if (b.category === 'mall') ctx.fillStyle = '#6d28d9';
       else if (b.category === 'hotel') ctx.fillStyle = '#be185d';
@@ -123,21 +156,36 @@ export function MinimapRadar({ hud, buildings, compact = false }: MinimapRadarPr
       );
     }
 
+    // Dynamic Entities & Radar Blips
     let missionEntity: { x: number; z: number } | null = null;
     for (let i = 0; i < hud.entities.length; i++) {
       const e = hud.entities[i];
+      const dx = e.x - px;
+      const dz = e.z - pz;
+      if (e.type !== 'mission' && dx * dx + dz * dz > cullRadiusSq) continue;
+
       const ex = e.x * scale;
       const ey = e.z * scale;
       if (e.type === 'vehicle') {
         ctx.fillStyle = '#38bdf8';
-        ctx.fillRect(ex - 2, ey - 2, 4, 4);
+        ctx.fillRect(ex - 1.8, ey - 1.8, 3.6, 3.6);
+      } else if (e.type === 'police_car') {
+        ctx.fillStyle = '#ef4444';
+        ctx.fillRect(ex - 2.6, ey - 2.2, 2.6, 4.4);
+        ctx.fillStyle = '#3b82f6';
+        ctx.fillRect(ex, ey - 2.2, 2.6, 4.4);
+      } else if (e.type === 'emergency') {
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillRect(ex - 2.3, ey - 2.3, 4.6, 4.6);
+        ctx.fillStyle = '#ef4444';
+        ctx.fillRect(ex - 0.7, ey - 1.8, 1.4, 3.6);
       } else if (e.type === 'truck' || e.type === 'bus') {
         ctx.fillStyle = '#fb923c';
-        ctx.fillRect(ex - 2.4, ey - 2.4, 4.8, 4.8);
+        ctx.fillRect(ex - 2.2, ey - 2.2, 4.4, 4.4);
       } else if (e.type === 'motorcycle') {
         ctx.fillStyle = '#a78bfa';
         ctx.beginPath();
-        ctx.arc(ex, ey, 2, 0, Math.PI * 2);
+        ctx.arc(ex, ey, 1.9, 0, Math.PI * 2);
         ctx.fill();
       } else if (e.type === 'helicopter' || e.type === 'airplane') {
         ctx.strokeStyle = e.type === 'airplane' ? '#facc15' : '#22d3ee';
@@ -150,6 +198,19 @@ export function MinimapRadar({ hud, buildings, compact = false }: MinimapRadarPr
         ctx.stroke();
       } else if (e.type === 'pickup') {
         ctx.fillStyle = '#4ade80';
+        ctx.beginPath();
+        ctx.arc(ex, ey, 2.1, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (e.type === 'ammo') {
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(ex - 2.1, ey - 2.1, 4.2, 4.2);
+      } else if (e.type === 'police') {
+        ctx.fillStyle = '#60a5fa';
+        ctx.beginPath();
+        ctx.arc(ex, ey, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (e.type === 'military') {
+        ctx.fillStyle = '#84cc16';
         ctx.beginPath();
         ctx.arc(ex, ey, 2.2, 0, Math.PI * 2);
         ctx.fill();
@@ -255,7 +316,7 @@ export function MinimapRadar({ hud, buildings, compact = false }: MinimapRadarPr
       </div>
 
       <div className="mt-1 flex items-center justify-between px-0.5 text-[10px] leading-none text-zinc-300">
-        <span className="truncate font-medium max-w-[104px]">{hud.interiorName ?? hud.district}</span>
+        <span className="truncate font-medium max-w-[108px]">{hud.interiorName ?? hud.district}</span>
         <span className="font-mono-tabular text-zinc-400">{hud.clockTimeStr}</span>
       </div>
     </div>

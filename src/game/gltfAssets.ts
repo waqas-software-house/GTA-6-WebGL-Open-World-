@@ -1067,24 +1067,25 @@ export async function createGltfAssetLibrary(): Promise<GltfAssetLibrary> {
 
   const cachedScenes = new Map<GltfModelKey, THREE.Group>();
 
+  const yieldFrame = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
   const entries = Object.entries(builders) as Array<[GltfModelKey, () => THREE.Group]>;
-  await Promise.all(
-    entries.map(async ([key, buildFn]) => {
-      const sourceGroup = buildFn();
-      const glb = (await exporter.parseAsync(sourceGroup, { binary: true })) as ArrayBuffer;
-      const gltf = await loader.parseAsync(glb, '');
-      cachedScenes.set(key, gltf.scene);
+  for (let i = 0; i < entries.length; i++) {
+    const [key, buildFn] = entries[i];
+    const sourceGroup = buildFn();
+    const glb = (await exporter.parseAsync(sourceGroup, { binary: true })) as ArrayBuffer;
+    const gltf = await loader.parseAsync(glb, '');
+    cachedScenes.set(key, gltf.scene);
 
-      sourceGroup.traverse((o) => {
-        const m = o as THREE.Mesh;
-        if (m.geometry) m.geometry.dispose();
-        if (m.material) {
-          if (Array.isArray(m.material)) m.material.forEach((mat) => mat.dispose());
-          else m.material.dispose();
-        }
-      });
-    }),
-  );
+    sourceGroup.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.geometry) m.geometry.dispose();
+      if (m.material) {
+        if (Array.isArray(m.material)) m.material.forEach((mat) => mat.dispose());
+        else m.material.dispose();
+      }
+    });
+    if (i < entries.length - 1) await yieldFrame();
+  }
 
   return {
     getClone: (key: GltfModelKey): THREE.Group => {

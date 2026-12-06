@@ -4,17 +4,22 @@ import {
   CharacterRig,
   createAnimState,
   createCharacterRig,
+  updateCharacterAnimation,
   updateFacialExpression,
 } from './character';
-import { resolveCylinderStaticCollisions } from './physics';
+import { resolveCylinderStaticCollisions, SpatialColliderIndex } from './physics';
+import { isInsideMilitaryBase } from './terrain';
 import { ProceduralTextureSet } from './textures';
-import { AABB, NpcData, VehicleData, WeatherType } from './types';
+import { AABB, NpcData, VehicleData, WeaponId, WeatherType } from './types';
+import { buildWeaponArsenalMeshes, setEquippedWeaponMesh, WeaponMeshSet } from './weapons';
 
 interface NpcInternal {
   data: NpcData;
   rig: CharacterRig;
   anim: CharacterAnimState;
+  weapons: WeaponMeshSet;
   idlePauseTimer: number;
+  spawnPos: THREE.Vector3;
 }
 
 const NPC_OUTFITS = [
@@ -30,6 +35,11 @@ const NPC_OUTFITS = [
   { shirtColor: 0x6366f1, pantsColor: 0x09090b, skinColor: 0x7d4c2d, hairColor: 0x09090b, hasSunglasses: false },
 ];
 
+const _npcMuzzle = new THREE.Vector3();
+const _npcAimDir = new THREE.Vector3();
+
+type NpcArchetype = 'civilian' | 'hostile' | 'police' | 'military' | 'medic';
+
 export function spawnNpcs(
   scene: THREE.Scene,
   textures: ProceduralTextureSet,
@@ -37,6 +47,7 @@ export function spawnNpcs(
   groundFn: (x: number, z: number) => number,
 ): {
   npcs: NpcData[];
+  triggerPanicNear: (pos: THREE.Vector3, radius: number) => void;
   updateNpcs: (
     dt: number,
     elapsed: number,
@@ -44,91 +55,133 @@ export function spawnNpcs(
     wantedLevel: number,
     inVehicle: boolean,
     weather: WeatherType,
-    colliders: AABB[],
+    colliders: AABB[] | SpatialColliderIndex,
     vehicles: VehicleData[],
     onNpcAttackPlayer: (dmg: number) => void,
+    onNpcFireShot: (origin: THREE.Vector3, dir: THREE.Vector3, weaponId: WeaponId, shooter: NpcData) => void,
+    streamRadius?: number,
+    frameIdx?: number,
   ) => void;
 } {
-  const spawnCoords: Array<[number, number, boolean, boolean]> = [
+  const spawnCoords: Array<[number, number, NpcArchetype, WeaponId?]> = [
     // Downtown Vice Sidewalks & Plazas
-    [9.5, 22, false, false],
-    [-9.8, 18, false, false],
-    [9.2, -12, false, false],
-    [-9.4, -18, false, false],
-    [14, 11, false, false],
-    [-16, 48, false, false],
-    [51, 20, false, false],
-    [51, -24, false, false],
-    [-51, -12, false, false],
-    [-51, 38, false, false],
-    [12, -52, false, false],
-    [-14, -68, false, false],
-    [24, -68, false, false],
-    [-68, -22, false, false],
-    [-68, 28, false, false],
+    [9.5, 22, 'civilian'],
+    [-9.8, 18, 'civilian'],
+    [9.2, -12, 'civilian'],
+    [-9.4, -18, 'civilian'],
+    [14, 11, 'civilian'],
+    [-16, 48, 'civilian'],
+    [51, 20, 'civilian'],
+    [51, -24, 'civilian'],
+    [-51, -12, 'civilian'],
+    [-51, 38, 'civilian'],
+    [12, -52, 'civilian'],
+    [-14, -68, 'civilian'],
+    [24, -68, 'civilian'],
+    [-68, -22, 'civilian'],
+    [-68, 28, 'civilian'],
 
-    // Walk-In Interiors (Hotel Lobby, Vice Mart, Galleria Mall, Airport Concourse)
-    [74, 2, false, false],
-    [76, -5, false, false],
-    [-34, 15, false, false],
-    [-28, 86, false, false],
-    [-33, 94, false, false],
-    [-26, 98, false, false],
-    [-193, 148, false, false],
-    [-195, 162, false, false],
+    // Walk-In Interiors (Hotel Lobby, Vice Mart, Galleria Mall, Airport Concourse, Diner)
+    [74, 2, 'civilian'],
+    [76, -5, 'civilian'],
+    [-34, 15, 'civilian'],
+    [-28, 86, 'civilian'],
+    [-33, 94, 'civilian'],
+    [-26, 98, 'civilian'],
+    [-193, 148, 'civilian'],
+    [-195, 162, 'civilian'],
+    [-31, -395, 'civilian'],
+    [-35, -399, 'civilian'],
 
-    // Vice General Hospital & Airport Grounds
-    [22, 66, false, false],
-    [36, 66, false, false],
-    [-136, 58, false, false],
-    [-178, 128, false, false],
+    // Vice General Hospital & Paramedics
+    [22, 66, 'medic'],
+    [36, 66, 'medic'],
+    [12, 65, 'medic'],
+    [-136, 58, 'civilian'],
+    [-178, 128, 'civilian'],
 
-    // Bayfront Park (Visitors + Rival Crew)
-    [-25, -24, true, false],
-    [-34, -34, true, false],
-    [-28, -36, true, false],
-    [-38, -22, false, false],
-    [-22, -40, false, false],
-    [42, 9.5, true, false],
+    // Bayfront Park & Seaport (Visitors + Armed Rival Crew)
+    [-25, -24, 'hostile', 'pistol'],
+    [-34, -34, 'hostile', 'bat'],
+    [-28, -36, 'hostile', 'pistol'],
+    [-38, -22, 'civilian'],
+    [-22, -40, 'civilian'],
+    [42, 9.5, 'hostile', 'pistol'],
+    [-148, 338, 'hostile', 'shotgun'],
+    [-136, 334, 'hostile', 'pistol'],
+    [26, 334, 'civilian'],
 
     // Ocean Drive Boardwalk, Beach & Pier
-    [87.5, 12, false, false],
-    [87.5, -14, false, false],
-    [87.5, 42, false, false],
-    [87.5, -45, false, false],
-    [87.5, 76, false, false],
-    [98, 22, false, false],
-    [101, -34, false, false],
+    [87.5, 12, 'civilian'],
+    [87.5, -14, 'civilian'],
+    [87.5, 42, 'civilian'],
+    [87.5, -45, 'civilian'],
+    [87.5, 76, 'civilian'],
+    [98, 22, 'civilian'],
+    [101, -34, 'civilian'],
+    [98, 210, 'civilian'],
 
-    // Starfish Estates Residents
-    [-40, 174, false, false],
-    [40, 186, false, false],
-    [-24, 188, false, false],
-    [22, 174, false, false],
+    // Starfish Estates & Westgate Residents
+    [-40, 174, 'civilian'],
+    [40, 186, 'civilian'],
+    [-24, 188, 'civilian'],
+    [22, 174, 'civilian'],
+    [-145, -18, 'civilian'],
+    [-190, 22, 'civilian'],
+
+    // Countryside Folks
+    [-150, -450, 'civilian'],
+    [28, -442, 'civilian'],
 
     // Police Patrols across Districts
-    [10, -14, false, true],
-    [65, -24, false, true],
-    [-10, 174, false, true],
-    [-66, 66, false, true],
-    [-176, 94, false, true],
+    [10, -14, 'police', 'pistol'],
+    [65, -24, 'police', 'pistol'],
+    [-10, 174, 'police', 'pistol'],
+    [-66, 66, 'police', 'rifle'],
+    [-176, 94, 'police', 'pistol'],
+    [-10, -168, 'police', 'pistol'],
+    [-40, -352, 'police', 'pistol'],
+
+    // Fort Horizon Military Base Sentries
+    [-272, -355, 'military', 'rifle'],
+    [-272, -364, 'military', 'rifle'],
+    [-342, -318, 'military', 'rifle'],
+    [-358, -322, 'military', 'rifle'],
+    [-312, -304, 'military', 'rifle'],
+    [-372, -378, 'military', 'shotgun'],
+    [-335, -390, 'military', 'rifle'],
   ];
 
   const internals: NpcInternal[] = [];
   const npcs: NpcData[] = [];
 
-  spawnCoords.forEach(([nx, nz, hostile, police], idx) => {
+  spawnCoords.forEach(([nx, nz, role, weaponOpt], idx) => {
     const outfit = NPC_OUTFITS[idx % NPC_OUTFITS.length];
+    const isPolice = role === 'police';
+    const isMilitary = role === 'military';
+    const isMedic = role === 'medic';
+    const isHostile = role === 'hostile';
+    const weapon: WeaponId =
+      weaponOpt ?? (isMilitary ? 'rifle' : isPolice ? 'pistol' : 'unarmed');
+
     const rig = createCharacterRig(textures, isSoftwareGl, {
       ...outfit,
-      isPolice: police,
+      isPolice,
+      isMilitary,
+      isMedic,
     });
+    const weapons = buildWeaponArsenalMeshes();
+    rig.weaponMount.add(weapons.root);
+    setEquippedWeaponMesh(weapons, weapon);
+
     const anim = createAnimState();
+    anim.equippedWeapon = weapon;
     const gy = groundFn(nx, nz);
     rig.root.position.set(nx, gy, nz);
     rig.root.rotation.y = (idx * 1.4) % (Math.PI * 2);
     scene.add(rig.root);
 
+    const maxHealth = isMilitary ? 175 : isPolice ? 140 : 100;
     const data: NpcData = {
       id: idx + 1,
       mesh: rig.root,
@@ -136,22 +189,47 @@ export function spawnNpcs(
       velocity: new THREE.Vector3(),
       heading: rig.root.rotation.y,
       walkPhase: idx * 0.9,
-      speed: hostile || police ? 2.3 : 1.75,
-      health: police ? 140 : 100,
-      maxHealth: police ? 140 : 100,
+      speed: isHostile || isPolice || isMilitary ? 2.3 : 1.75,
+      health: maxHealth,
+      maxHealth,
       stunTimer: 0,
       fleeTimer: 0,
       patrolTurnTimer: 2 + (idx % 4),
       attackCooldown: 0,
-      isHostile: hostile,
-      isPolice: police,
+      fireCooldown: 0.4 + (idx % 3) * 0.25,
+      downedTimer: 0,
+      isHostile,
+      isPolice,
+      isMilitary,
+      isMedic,
+      weapon,
       hitFlash: 0,
       expression: 'neutral',
     };
 
-    internals.push({ data, rig, anim, idlePauseTimer: 0 });
+    internals.push({
+      data,
+      rig,
+      anim,
+      weapons,
+      idlePauseTimer: 0,
+      spawnPos: new THREE.Vector3(nx, gy, nz),
+    });
     npcs.push(data);
   });
+
+  const triggerPanicNear = (pos: THREE.Vector3, radius: number) => {
+    const rSq = radius * radius;
+    for (let i = 0; i < internals.length; i++) {
+      const n = internals[i].data;
+      if (n.downedTimer > 0) continue;
+      if (n.position.distanceToSquared(pos) <= rSq) {
+        if (!n.isPolice && !n.isMilitary && !n.isHostile) {
+          n.fleeTimer = 8.5;
+        }
+      }
+    }
+  };
 
   const updateNpcs = (
     dt: number,
@@ -160,20 +238,63 @@ export function spawnNpcs(
     wantedLevel: number,
     inVehicle: boolean,
     weather: WeatherType,
-    colliders: AABB[],
+    colliders: AABB[] | SpatialColliderIndex,
     vehicles: VehicleData[],
     onNpcAttackPlayer: (dmg: number) => void,
+    onNpcFireShot: (origin: THREE.Vector3, dir: THREE.Vector3, weaponId: WeaponId, shooter: NpcData) => void,
+    streamRadius = 560,
+    frameIdx = 0,
   ) => {
     const isRain = weather !== 'clear';
+    const playerInMilBase = isInsideMilitaryBase(playerPos.x, playerPos.z);
+    const cullDist = Math.min(230, streamRadius * 0.65);
+    const cullDistSq = cullDist * cullDist;
 
     for (let i = 0; i < internals.length; i++) {
       const item = internals[i];
-      const { data: n, rig, anim } = item;
+      const { data: n, rig, anim, weapons } = item;
 
       if (n.hitFlash > 0) n.hitFlash = Math.max(0, n.hitFlash - dt * 5);
       if (n.attackCooldown > 0) n.attackCooldown = Math.max(0, n.attackCooldown - dt);
+      if (n.fireCooldown > 0) n.fireCooldown = Math.max(0, n.fireCooldown - dt);
 
-      const distToPlayer = Math.hypot(n.position.x - playerPos.x, n.position.z - playerPos.z);
+      // Handle downed / knocked-out state & respawn cycle
+      if (n.health <= 0 && n.downedTimer <= 0) {
+        n.downedTimer = 14.0;
+        n.stunTimer = 0;
+        rig.weaponMount.visible = false;
+      }
+
+      const dxP = n.position.x - playerPos.x;
+      const dzP = n.position.z - playerPos.z;
+      const distSq = dxP * dxP + dzP * dzP;
+
+      if (n.downedTimer > 0) {
+        n.downedTimer -= dt;
+        const visibleDowned = distSq <= cullDistSq;
+        rig.root.visible = visibleDowned;
+        if (visibleDowned) {
+          rig.root.rotation.x = THREE.MathUtils.lerp(rig.root.rotation.x, -Math.PI * 0.48, 1 - Math.exp(-10 * dt));
+          rig.root.position.y = groundFn(n.position.x, n.position.z) + 0.22;
+        }
+        if (n.downedTimer <= 0) {
+          n.position.copy(item.spawnPos);
+          n.health = n.maxHealth;
+          n.velocity.set(0, 0, 0);
+          rig.root.rotation.x = 0;
+          rig.weaponMount.visible = n.weapon !== 'unarmed';
+        }
+        continue;
+      }
+
+      if (distSq > cullDistSq) {
+        rig.root.visible = false;
+        continue;
+      }
+      rig.root.visible = true;
+
+      rig.root.rotation.x = THREE.MathUtils.lerp(rig.root.rotation.x, 0, 1 - Math.exp(-10 * dt));
+      const distToPlayer = Math.sqrt(distSq);
 
       if (n.stunTimer > 0) {
         n.stunTimer = Math.max(0, n.stunTimer - dt);
@@ -185,29 +306,69 @@ export function spawnNpcs(
           1 - Math.exp(-12 * dt),
         );
         anim.expression = 'shock';
+        anim.aiming = false;
       } else {
-        const policeAggro = n.isPolice && wantedLevel >= 1 && distToPlayer < 52;
-        const hostileAggro = n.isHostile && (distToPlayer < 14 || n.health < n.maxHealth);
+        const policeAggro = n.isPolice && wantedLevel >= 1 && distToPlayer < 65;
+        const milAggro = n.isMilitary && (playerInMilBase || wantedLevel >= 3) && distToPlayer < 75;
+        const hostileAggro = n.isHostile && (distToPlayer < 17 || n.health < n.maxHealth);
 
-        if ((policeAggro || hostileAggro) && !inVehicle && distToPlayer < 48) {
+        const isAggro = (policeAggro || milAggro || hostileAggro) && distToPlayer < 68;
+        const hasFirearm =
+          n.weapon === 'pistol' || n.weapon === 'rifle' || n.weapon === 'shotgun' || n.weapon === 'sniper';
+
+        if (isAggro) {
           item.idlePauseTimer = 0;
           const toPX = playerPos.x - n.position.x;
           const toPZ = playerPos.z - n.position.z;
           n.heading = Math.atan2(toPX, toPZ);
           anim.expression = 'fierce';
 
-          if (distToPlayer > 1.45) {
-            n.speed = n.isPolice ? 5.3 : 4.6;
+          if (hasFirearm && distToPlayer < 48 && distToPlayer > 2.2) {
+            // Tactical firearm engagement
+            anim.aiming = true;
+            anim.equippedWeapon = n.isPolice && wantedLevel >= 3 ? 'rifle' : n.weapon;
+            setEquippedWeaponMesh(weapons, anim.equippedWeapon);
+
+            if (distToPlayer > 18) {
+              n.speed = n.isMilitary || n.isPolice ? 4.4 : 3.8;
+            } else {
+              n.speed = 0.25;
+            }
+
+            if (n.fireCooldown <= 0) {
+              n.fireCooldown =
+                anim.equippedWeapon === 'rifle' ? 0.42 : anim.equippedWeapon === 'shotgun' ? 1.25 : 0.85;
+              anim.recoilTimer = 0.14;
+              weapons.muzzleFlash.getWorldPosition(_npcMuzzle);
+              _npcAimDir.set(
+                playerPos.x - _npcMuzzle.x,
+                playerPos.y + (inVehicle ? 0.85 : 1.2) - _npcMuzzle.y,
+                playerPos.z - _npcMuzzle.z,
+              );
+              if (_npcAimDir.lengthSq() > 0.01) {
+                _npcAimDir.normalize();
+                onNpcFireShot(_npcMuzzle, _npcAimDir, anim.equippedWeapon, n);
+              }
+            }
           } else {
-            n.speed = 0.2;
-            if (n.attackCooldown <= 0) {
-              n.attackCooldown = 1.25;
-              anim.punchTimer = 0.28;
-              anim.punchDuration = 0.28;
-              onNpcAttackPlayer(n.isPolice ? 12 : 8);
+            // Melee close-quarters chase
+            anim.aiming = false;
+            if (distToPlayer > 1.55 && !inVehicle) {
+              n.speed = n.isPolice || n.isMilitary ? 5.3 : 4.6;
+            } else if (!inVehicle) {
+              n.speed = 0.2;
+              if (n.attackCooldown <= 0) {
+                n.attackCooldown = 1.15;
+                anim.punchTimer = 0.28;
+                anim.punchDuration = 0.28;
+                onNpcAttackPlayer(n.isMilitary ? 15 : n.isPolice ? 12 : 8);
+              }
+            } else {
+              n.speed = 0.3;
             }
           }
-        } else if (n.fleeTimer > 0 && !n.isPolice && !n.isHostile) {
+        } else if (n.fleeTimer > 0 && !n.isPolice && !n.isMilitary && !n.isHostile) {
+          anim.aiming = false;
           item.idlePauseTimer = 0;
           n.fleeTimer = Math.max(0, n.fleeTimer - dt);
           const awayX = n.position.x - playerPos.x;
@@ -216,16 +377,18 @@ export function spawnNpcs(
           n.speed = 5.4;
           anim.expression = 'shock';
         } else if (item.idlePauseTimer > 0 && !isRain) {
+          anim.aiming = false;
           item.idlePauseTimer = Math.max(0, item.idlePauseTimer - dt);
           n.speed = 0;
           anim.expression = 'neutral';
         } else {
-          n.speed = isRain && !n.isPolice ? 3.2 : 1.78;
-          anim.expression = isRain && !n.isPolice ? 'focus' : 'neutral';
+          anim.aiming = false;
+          n.speed = isRain && !n.isPolice && !n.isMilitary ? 3.2 : 1.78;
+          anim.expression = isRain && !n.isPolice && !n.isMilitary ? 'focus' : 'neutral';
           n.patrolTurnTimer -= dt;
           if (n.patrolTurnTimer <= 0) {
             n.patrolTurnTimer = 2.8 + Math.random() * 4.2;
-            if (!n.isPolice && !n.isHostile && !isRain && Math.random() < 0.22) {
+            if (!n.isPolice && !n.isMilitary && !n.isHostile && !isRain && Math.random() < 0.22) {
               item.idlePauseTimer = 1.4 + Math.random() * 2.0;
             } else {
               n.heading += (Math.random() - 0.5) * 1.65;
@@ -257,43 +420,24 @@ export function spawnNpcs(
           n.heading += Math.PI * 0.75;
         }
 
-        if (n.speed > 0.15) {
-          n.walkPhase += dt * n.speed * 3.8;
-          const s = Math.sin(n.walkPhase);
-          const swing = n.speed > 3.5 ? 0.82 : 0.46;
-          rig.leftHip.rotation.x = s * swing;
-          rig.rightHip.rotation.x = -s * swing;
-          rig.leftShoulder.rotation.x = -s * swing * 0.8;
-          rig.rightShoulder.rotation.x = s * swing * 0.8;
-        } else {
-          rig.leftHip.rotation.x = THREE.MathUtils.lerp(rig.leftHip.rotation.x, 0, 1 - Math.exp(-8 * dt));
-          rig.rightHip.rotation.x = THREE.MathUtils.lerp(rig.rightHip.rotation.x, 0, 1 - Math.exp(-8 * dt));
-          rig.leftShoulder.rotation.x = THREE.MathUtils.lerp(rig.leftShoulder.rotation.x, 0, 1 - Math.exp(-8 * dt));
-          rig.rightShoulder.rotation.x = THREE.MathUtils.lerp(rig.rightShoulder.rotation.x, 0, 1 - Math.exp(-8 * dt));
+        const animLodNear = distSq <= 75 * 75;
+        if (animLodNear || (i + frameIdx) % 2 === 0) {
+          updateCharacterAnimation(
+            rig,
+            anim,
+            animLodNear ? dt : dt * 2,
+            elapsed,
+            n.speed,
+            0,
+            true,
+            n.speed > 3.8,
+            false,
+          );
         }
-
-        if (anim.punchTimer > 0) {
-          anim.punchTimer = Math.max(0, anim.punchTimer - dt);
-          const t = Math.sin((anim.punchTimer / anim.punchDuration) * Math.PI);
-          rig.rightShoulder.rotation.x = -1.55 * t;
-          rig.torso.rotation.y = 0.5 * t;
-        } else {
-          rig.torso.rotation.y = 0;
-        }
-
-        rig.torso.rotation.x = THREE.MathUtils.lerp(
-          rig.torso.rotation.x,
-          n.speed > 3.5 ? 0.2 : 0.04,
-          1 - Math.exp(-8 * dt),
-        );
-        rig.head.rotation.y = Math.sin(elapsed * 1.4 + n.id) * 0.16;
       }
 
-      updateFacialExpression(rig, anim, dt);
-
-      if (n.health <= 0 && n.stunTimer <= 0) {
-        n.health = n.maxHealth;
-        n.fleeTimer = n.isHostile || n.isPolice ? 0 : 6.0;
+      if (distSq <= 40 * 40) {
+        updateFacialExpression(rig, anim, dt);
       }
 
       for (let vIdx = 0; vIdx < vehicles.length; vIdx++) {
@@ -312,6 +456,7 @@ export function spawnNpcs(
           );
           n.stunTimer = 0.9;
           n.fleeTimer = 6.0;
+          n.health = Math.max(0, n.health - Math.abs(v.speed) * 4.5);
         }
       }
 
@@ -321,5 +466,5 @@ export function spawnNpcs(
     }
   };
 
-  return { npcs, updateNpcs };
+  return { npcs, triggerPanicNear, updateNpcs };
 }

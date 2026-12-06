@@ -5,16 +5,19 @@ import {
   Bike,
   Bus,
   Car,
+  Crosshair,
   Flame,
   Footprints,
   Megaphone,
   Plane,
+  RefreshCw,
+  RotateCw,
   Shield,
   Truck,
   Wind,
   Zap,
 } from 'lucide-react';
-import { InputState, VehicleKind } from '../game/types';
+import { InputState, VehicleKind, WeaponHudState } from '../game/types';
 
 interface VirtualJoystickProps {
   inputRef: React.MutableRefObject<InputState>;
@@ -22,6 +25,7 @@ interface VirtualJoystickProps {
   vehicleKind: VehicleKind | null;
   nearbyVehicleName: string | null;
   nearbyVehicleKind: VehicleKind | null;
+  weapon: WeaponHudState;
   onUnlockAudio: () => void;
 }
 
@@ -31,6 +35,7 @@ export function VirtualJoystick({
   vehicleKind,
   nearbyVehicleName,
   nearbyVehicleKind,
+  weapon,
   onUnlockAudio,
 }: VirtualJoystickProps) {
   const baseRef = useRef<HTMLDivElement | null>(null);
@@ -42,11 +47,17 @@ export function VirtualJoystick({
     sprintLock: false,
   });
   const [sprintToggle, setSprintToggle] = useState(false);
+  const [aimToggle, setAimToggle] = useState(false);
 
   useEffect(() => {
     inputRef.current.ascend = false;
     inputRef.current.descend = false;
     inputRef.current.blockHeld = false;
+    inputRef.current.fireHeld = false;
+    if (inVehicle || !weapon.isFirearm) {
+      inputRef.current.aimHeld = false;
+      setAimToggle(false);
+    }
     return () => {
       inputRef.current.joyX = 0;
       inputRef.current.joyY = 0;
@@ -54,8 +65,10 @@ export function VirtualJoystick({
       inputRef.current.ascend = false;
       inputRef.current.descend = false;
       inputRef.current.blockHeld = false;
+      inputRef.current.fireHeld = false;
+      inputRef.current.aimHeld = false;
     };
-  }, [inVehicle, vehicleKind, inputRef]);
+  }, [inVehicle, vehicleKind, weapon.isFirearm, inputRef]);
 
   const maxRadius = 46;
 
@@ -150,10 +163,16 @@ export function VirtualJoystick({
     inputRef.current.descend = false;
   };
 
-  const triggerPunch = (e: React.PointerEvent) => {
+  const pressFireOrPunch = (e: React.PointerEvent) => {
     e.stopPropagation();
     onUnlockAudio();
+    inputRef.current.fireHeld = true;
     inputRef.current.punchPressed = true;
+  };
+
+  const releaseFireOrPunch = (e: React.PointerEvent) => {
+    e.stopPropagation();
+    inputRef.current.fireHeld = false;
   };
 
   const triggerKick = (e: React.PointerEvent) => {
@@ -177,6 +196,26 @@ export function VirtualJoystick({
   const releaseBlock = (e: React.PointerEvent) => {
     e.stopPropagation();
     inputRef.current.blockHeld = false;
+  };
+
+  const triggerReload = (e: React.PointerEvent) => {
+    e.stopPropagation();
+    onUnlockAudio();
+    inputRef.current.reloadPressed = true;
+  };
+
+  const triggerNextWeapon = (e: React.PointerEvent) => {
+    e.stopPropagation();
+    onUnlockAudio();
+    inputRef.current.nextWeaponPressed = true;
+  };
+
+  const toggleAim = (e: React.PointerEvent) => {
+    e.stopPropagation();
+    onUnlockAudio();
+    const next = !aimToggle;
+    setAimToggle(next);
+    inputRef.current.aimHeld = next;
   };
 
   const triggerInteract = (e: React.PointerEvent) => {
@@ -258,7 +297,7 @@ export function VirtualJoystick({
 
       {/* Right-Thumb Action Pad */}
       <div className="pointer-events-auto fixed bottom-6 right-5 z-30 flex flex-col items-end gap-2.5 touch-none">
-        {/* Top Row: Contextual Enter/Exit & Secondary Combat/Vehicle Actions */}
+        {/* Top Row: Weapon Switch, Reload/Aim or Melee, and Contextual Vehicle Prompt */}
         <div className="flex items-center gap-2">
           {(inVehicle || nearbyVehicleName) && (
             <button
@@ -288,16 +327,68 @@ export function VirtualJoystick({
             <>
               <button
                 type="button"
-                onPointerDown={holdBlock}
-                onPointerUp={releaseBlock}
-                onPointerCancel={releaseBlock}
-                onPointerLeave={releaseBlock}
-                className="flex h-11 w-11 flex-col items-center justify-center rounded-full border border-sky-400/40 bg-zinc-900/90 text-sky-200 shadow-lg active:scale-95 transition-transform"
-                aria-label="Guard"
+                onPointerDown={triggerNextWeapon}
+                className="flex h-11 w-11 flex-col items-center justify-center rounded-full border border-white/25 bg-zinc-900/92 text-zinc-100 shadow-lg active:scale-95 transition-transform"
+                aria-label="Switch Weapon"
               >
-                <Shield className="h-4 w-4" />
-                <span className="text-[9px] font-semibold leading-none mt-0.5">Guard</span>
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span className="text-[9px] font-bold leading-none mt-0.5">{weapon.shortLabel}</span>
               </button>
+
+              {weapon.isFirearm ? (
+                <>
+                  <button
+                    type="button"
+                    onPointerDown={triggerReload}
+                    className="flex h-11 w-11 flex-col items-center justify-center rounded-full border border-amber-400/45 bg-zinc-900/90 text-amber-200 shadow-lg active:scale-95 transition-transform"
+                    aria-label="Reload Weapon"
+                  >
+                    <RotateCw className="h-4 w-4" />
+                    <span className="text-[9px] font-semibold leading-none mt-0.5">
+                      {weapon.ammoInMag}/{weapon.reserveAmmo}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onPointerDown={toggleAim}
+                    className={`flex h-12 w-12 flex-col items-center justify-center rounded-full border shadow-lg active:scale-95 transition-transform ${
+                      aimToggle
+                        ? 'border-sky-300 bg-sky-500 text-white'
+                        : 'border-sky-400/45 bg-zinc-900/90 text-sky-200'
+                    }`}
+                    aria-label="Toggle Aim Sight"
+                  >
+                    <Crosshair className="h-4 w-4" />
+                    <span className="text-[10px] font-bold leading-none mt-0.5">Aim</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onPointerDown={holdBlock}
+                    onPointerUp={releaseBlock}
+                    onPointerCancel={releaseBlock}
+                    onPointerLeave={releaseBlock}
+                    className="flex h-11 w-11 flex-col items-center justify-center rounded-full border border-sky-400/40 bg-zinc-900/90 text-sky-200 shadow-lg active:scale-95 transition-transform"
+                    aria-label="Guard"
+                  >
+                    <Shield className="h-4 w-4" />
+                    <span className="text-[9px] font-semibold leading-none mt-0.5">Guard</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onPointerDown={triggerKick}
+                    className="flex h-12 w-12 flex-col items-center justify-center rounded-full border border-amber-400/50 bg-amber-600/90 text-white shadow-lg active:scale-95 transition-transform"
+                    aria-label="Heavy Kick"
+                  >
+                    <Footprints className="h-4 w-4" />
+                    <span className="text-[10px] font-bold leading-none mt-0.5">Kick</span>
+                  </button>
+                </>
+              )}
 
               <button
                 type="button"
@@ -307,16 +398,6 @@ export function VirtualJoystick({
               >
                 <Wind className="h-4 w-4" />
                 <span className="text-[9px] font-semibold leading-none mt-0.5">Dodge</span>
-              </button>
-
-              <button
-                type="button"
-                onPointerDown={triggerKick}
-                className="flex h-12 w-12 flex-col items-center justify-center rounded-full border border-amber-400/50 bg-amber-600/90 text-white shadow-lg active:scale-95 transition-transform"
-                aria-label="Heavy Kick"
-              >
-                <Footprints className="h-4 w-4" />
-                <span className="text-[10px] font-bold leading-none mt-0.5">Kick</span>
               </button>
             </>
           )}
@@ -389,12 +470,16 @@ export function VirtualJoystick({
               {!inVehicle && (
                 <button
                   type="button"
-                  onPointerDown={triggerPunch}
+                  onPointerDown={pressFireOrPunch}
+                  onPointerUp={releaseFireOrPunch}
+                  onPointerCancel={releaseFireOrPunch}
                   className="flex h-16 w-16 flex-col items-center justify-center rounded-full border-2 border-rose-300/70 bg-rose-600/90 text-white shadow-lg active:scale-95 transition-transform"
-                  aria-label="Punch"
+                  aria-label={weapon.isFirearm ? 'Fire Weapon' : 'Attack'}
                 >
-                  <Flame className="h-6 w-6" />
-                  <span className="text-[11px] font-bold leading-none mt-0.5">Punch</span>
+                  {weapon.isFirearm ? <Crosshair className="h-6 w-6" /> : <Flame className="h-6 w-6" />}
+                  <span className="text-[11px] font-bold leading-none mt-0.5">
+                    {weapon.isFirearm ? 'Fire' : weapon.equipped === 'bat' ? 'Swing' : 'Punch'}
+                  </span>
                 </button>
               )}
             </>

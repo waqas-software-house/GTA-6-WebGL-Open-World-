@@ -6,9 +6,44 @@ export type WeatherType = 'clear' | 'rain' | 'storm';
 
 export type GameMode = 'menu' | 'playing' | 'paused';
 
+export type GraphicsTier = 'low' | 'medium' | 'high' | 'ultra';
+export type GraphicsQualityMode = 'auto' | GraphicsTier;
+
 export type VehicleKind = 'car' | 'motorcycle' | 'truck' | 'bus' | 'helicopter' | 'airplane';
 
+export type VehicleRole = 'civilian' | 'police' | 'ambulance' | 'firetruck' | 'military';
+
 export type FacialExpression = 'neutral' | 'focus' | 'fierce' | 'shock';
+
+export type WeaponId = 'unarmed' | 'bat' | 'pistol' | 'rifle' | 'shotgun' | 'sniper';
+
+export interface WeaponSpec {
+  id: WeaponId;
+  slotIndex: number;
+  name: string;
+  shortLabel: string;
+  isFirearm: boolean;
+  damage: number;
+  range: number;
+  fireRate: number;
+  reloadTime: number;
+  magSize: number;
+  maxReserve: number;
+  pellets: number;
+  spread: number;
+  adsSpread: number;
+  recoilPitch: number;
+  adsFov: number;
+  auto: boolean;
+  knockback: number;
+}
+
+export interface WeaponSlotState {
+  id: WeaponId;
+  ammoInMag: number;
+  reserveAmmo: number;
+  unlocked: boolean;
+}
 
 export type BuildingCategory =
   | 'skyscraper'
@@ -18,7 +53,10 @@ export type BuildingCategory =
   | 'residential'
   | 'park'
   | 'airport'
-  | 'bridge';
+  | 'bridge'
+  | 'military'
+  | 'industrial'
+  | 'rural';
 
 export interface BuildingFootprint {
   x: number;
@@ -46,6 +84,11 @@ export interface InputState {
   blockHeld: boolean;
   interactPressed: boolean;
   hornPressed: boolean;
+  fireHeld: boolean;
+  aimHeld: boolean;
+  reloadPressed: boolean;
+  weaponSlotPressed: number; // -1 when idle, 0..5 to select weapon slot
+  nextWeaponPressed: boolean;
   // Virtual joystick analog vector (-1..1)
   joyX: number;
   joyY: number;
@@ -77,11 +120,15 @@ export interface DynamicProp {
   mass: number;
   sleeping: boolean;
   hitFlash: number;
+  explosive?: boolean;
+  exploded?: boolean;
+  health?: number;
 }
 
 export interface VehicleData {
   id: number;
   kind: VehicleKind;
+  role: VehicleRole;
   variant?: 'coupe' | 'suv' | 'sedan';
   name: string;
   mesh: THREE.Group;
@@ -94,6 +141,8 @@ export interface VehicleData {
   bodyTiltGroup?: THREE.Object3D;
   headlights: THREE.MeshStandardMaterial[];
   taillights: THREE.MeshStandardMaterial[];
+  sirenLights: THREE.MeshStandardMaterial[];
+  paintMaterials: THREE.MeshStandardMaterial[];
   position: THREE.Vector3;
   velocity: THREE.Vector3;
   heading: number;
@@ -115,6 +164,13 @@ export interface VehicleData {
   suspensionVel: number;
   suspensionPitch: number;
   suspensionRoll: number;
+  health: number;
+  maxHealth: number;
+  destroyed: boolean;
+  sirenActive: boolean;
+  smokeTimer: number;
+  emergencyTarget: THREE.Vector3 | null;
+  deployTimer: number;
 }
 
 export interface NpcData {
@@ -133,12 +189,18 @@ export interface NpcData {
   attackCooldown: number;
   isHostile: boolean;
   isPolice: boolean;
+  isMilitary?: boolean;
+  isMedic?: boolean;
+  weapon: WeaponId;
+  fireCooldown: number;
   hitFlash: number;
   expression: FacialExpression;
+  downedTimer: number;
 }
 
 export interface PickupData {
   id: number;
+  kind: 'cash' | 'ammo' | 'health';
   mesh: THREE.Group;
   position: THREE.Vector3;
   amount: number;
@@ -175,10 +237,31 @@ export interface MinimapEntity {
     | 'bus'
     | 'helicopter'
     | 'airplane'
+    | 'police_car'
+    | 'emergency'
+    | 'military'
     | 'pickup'
+    | 'ammo'
     | 'npc'
     | 'hostile'
+    | 'police'
     | 'mission';
+}
+
+export interface WeaponHudState {
+  equipped: WeaponId;
+  name: string;
+  shortLabel: string;
+  isFirearm: boolean;
+  ammoInMag: number;
+  magSize: number;
+  reserveAmmo: number;
+  isReloading: boolean;
+  reloadProgress: number;
+  isAiming: boolean;
+  isSniperScoped: boolean;
+  crosshairSpread: number;
+  slots: WeaponSlotState[];
 }
 
 export interface HudSnapshot {
@@ -203,6 +286,10 @@ export interface HudSnapshot {
   playerZ: number;
   playerHeading: number;
   cameraYaw: number;
+  weapon: WeaponHudState;
+  hitMarkerTimer: number;
+  hitMarkerKill: boolean;
+  emergencyActive: boolean;
   entities: MinimapEntity[];
   timeOfDay: TimeOfDay;
   clockTimeStr: string;
@@ -210,4 +297,6 @@ export interface HudSnapshot {
   mission: MissionState | null;
   muted: boolean;
   fps: number;
+  graphicsMode: GraphicsQualityMode;
+  effectiveQuality: GraphicsTier;
 }

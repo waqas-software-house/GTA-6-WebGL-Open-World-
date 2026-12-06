@@ -4,8 +4,9 @@ import { GameHud } from './components/GameHud';
 import { VirtualJoystick } from './components/VirtualJoystick';
 import { soundEngine } from './game/audio';
 import { BuildingFootprint } from './game/city';
-import { GameMode, HudSnapshot, InputState, TimeOfDay, WeatherType } from './game/types';
+import { GameMode, GraphicsQualityMode, HudSnapshot, InputState, TimeOfDay, WeatherType } from './game/types';
 import { ViceEngine } from './game/ViceEngine';
+import { createInitialWeaponSlots, WEAPON_SPECS } from './game/weapons';
 
 const INITIAL_HUD: HudSnapshot = {
   health: 100,
@@ -29,6 +30,24 @@ const INITIAL_HUD: HudSnapshot = {
   playerZ: 22,
   playerHeading: Math.PI,
   cameraYaw: 0,
+  weapon: {
+    equipped: 'unarmed',
+    name: WEAPON_SPECS.unarmed.name,
+    shortLabel: WEAPON_SPECS.unarmed.shortLabel,
+    isFirearm: false,
+    ammoInMag: 0,
+    magSize: 0,
+    reserveAmmo: 0,
+    isReloading: false,
+    reloadProgress: 0,
+    isAiming: false,
+    isSniperScoped: false,
+    crosshairSpread: 0,
+    slots: createInitialWeaponSlots(),
+  },
+  hitMarkerTimer: 0,
+  hitMarkerKill: false,
+  emergencyActive: false,
   entities: [],
   timeOfDay: 'sunset',
   clockTimeStr: '18:12',
@@ -36,6 +55,8 @@ const INITIAL_HUD: HudSnapshot = {
   mission: null,
   muted: false,
   fps: 60,
+  graphicsMode: 'auto',
+  effectiveQuality: 'high',
 };
 
 export default function App() {
@@ -58,6 +79,11 @@ export default function App() {
     blockHeld: false,
     interactPressed: false,
     hornPressed: false,
+    fireHeld: false,
+    aimHeld: false,
+    reloadPressed: false,
+    weaponSlotPressed: 0,
+    nextWeaponPressed: false,
     joyX: 0,
     joyY: 0,
     joyActive: false,
@@ -84,11 +110,12 @@ export default function App() {
   // Look drag & pinch-to-zoom state on canvas
   const lookPointerRef = useRef<{
     id: number | null;
+    button: number;
     lastX: number;
     lastY: number;
     totalDist: number;
     isTouch: boolean;
-  }>({ id: null, lastX: 0, lastY: 0, totalDist: 0, isTouch: false });
+  }>({ id: null, button: 0, lastX: 0, lastY: 0, totalDist: 0, isTouch: false });
   const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const lastPinchDistRef = useRef<number | null>(null);
 
@@ -164,6 +191,20 @@ export default function App() {
     engineRef.current?.respawnPlayer();
   }, []);
 
+  const handleSelectWeaponSlot = useCallback((slotOneBased: number) => {
+    soundEngine.init();
+    engineRef.current?.selectWeaponSlot(slotOneBased);
+  }, []);
+
+  const handleReload = useCallback(() => {
+    soundEngine.init();
+    engineRef.current?.triggerReload();
+  }, []);
+
+  const handleSetGraphicsQuality = useCallback((quality: GraphicsQualityMode) => {
+    engineRef.current?.setGraphicsQuality(quality);
+  }, []);
+
   // Global keyboard bindings
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -213,7 +254,33 @@ export default function App() {
           if (!e.repeat && e.code === 'KeyC') inp.dodgePressed = true;
           break;
         case 'KeyF':
+          inp.fireHeld = true;
           if (!e.repeat) inp.punchPressed = true;
+          break;
+        case 'KeyR':
+          if (!e.repeat) inp.reloadPressed = true;
+          break;
+        case 'Tab':
+          e.preventDefault();
+          if (!e.repeat) inp.nextWeaponPressed = true;
+          break;
+        case 'Digit1':
+          if (!e.repeat) inp.weaponSlotPressed = 1;
+          break;
+        case 'Digit2':
+          if (!e.repeat) inp.weaponSlotPressed = 2;
+          break;
+        case 'Digit3':
+          if (!e.repeat) inp.weaponSlotPressed = 3;
+          break;
+        case 'Digit4':
+          if (!e.repeat) inp.weaponSlotPressed = 4;
+          break;
+        case 'Digit5':
+          if (!e.repeat) inp.weaponSlotPressed = 5;
+          break;
+        case 'Digit6':
+          if (!e.repeat) inp.weaponSlotPressed = 6;
           break;
         case 'KeyQ':
           if (!e.repeat) inp.kickPressed = true;
@@ -272,6 +339,9 @@ export default function App() {
         case 'ControlLeft':
           inp.descend = false;
           break;
+        case 'KeyF':
+          inp.fireHeld = false;
+          break;
         case 'KeyB':
           inp.blockHeld = false;
           break;
@@ -288,6 +358,8 @@ export default function App() {
       inp.ascend = false;
       inp.descend = false;
       inp.blockHeld = false;
+      inp.fireHeld = false;
+      inp.aimHeld = false;
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -300,7 +372,7 @@ export default function App() {
     };
   }, [updateMode]);
 
-  // Canvas pointer look, pinch zoom & click-to-attack handlers
+  // Canvas pointer look, ADS aiming, pinch zoom & click-to-attack handlers
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (modeRef.current !== 'playing') return;
     soundEngine.init();
@@ -310,10 +382,21 @@ export default function App() {
         const pts = Array.from(activeTouchesRef.current.values());
         lastPinchDistRef.current = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       }
+    } else {
+      if (e.button === 2) {
+        inputRef.current.aimHeld = true;
+      } else if (e.button === 0 && inputRef.current.aimHeld) {
+        // Left click while aiming fires immediately without cancelling RMB look drag
+        inputRef.current.fireHeld = true;
+        inputRef.current.punchPressed = true;
+        return;
+      }
     }
+
     if (lookPointerRef.current.id !== null) return;
     lookPointerRef.current = {
       id: e.pointerId,
+      button: e.button,
       lastX: e.clientX,
       lastY: e.clientY,
       totalDist: 0,
@@ -359,18 +442,29 @@ export default function App() {
       if (activeTouchesRef.current.size < 2) {
         lastPinchDistRef.current = null;
       }
+    } else {
+      if (e.button === 0) {
+        inputRef.current.fireHeld = false;
+      }
+      if (e.button === 2) {
+        inputRef.current.aimHeld = false;
+      }
     }
+
     const lp = lookPointerRef.current;
     if (lp.id !== e.pointerId) return;
-    // Quick mouse click without drag triggers punch (left) or heavy kick (right)
+
+    // Quick mouse click without drag triggers primary attack (left) or heavy kick when unarmed (right)
     if (!lp.isTouch && lp.totalDist < 6 && modeRef.current === 'playing') {
       if (e.button === 0) inputRef.current.punchPressed = true;
-      else if (e.button === 2) inputRef.current.kickPressed = true;
+      else if (e.button === 2 && !hud.weapon.isFirearm) inputRef.current.kickPressed = true;
     }
+
     if (e.pointerType === 'touch' && activeTouchesRef.current.size === 1) {
       const entry = activeTouchesRef.current.entries().next().value;
       if (entry) {
         lp.id = entry[0];
+        lp.button = 0;
         lp.lastX = entry[1].x;
         lp.lastY = entry[1].y;
         lp.totalDist = 10;
@@ -423,6 +517,9 @@ export default function App() {
             onResetCamera={handleResetCamera}
             onCycleZoom={handleCycleZoom}
             onRespawn={handleRespawn}
+            onSelectWeaponSlot={handleSelectWeaponSlot}
+            onReload={handleReload}
+            onSetGraphicsQuality={handleSetGraphicsQuality}
             onPause={() => updateMode('paused')}
           />
 
@@ -433,6 +530,7 @@ export default function App() {
               vehicleKind={hud.vehicleKind}
               nearbyVehicleName={hud.nearbyVehicleName}
               nearbyVehicleKind={hud.nearbyVehicleKind}
+              weapon={hud.weapon}
               onUnlockAudio={() => soundEngine.init()}
             />
           )}
@@ -450,10 +548,10 @@ export default function App() {
               Vice Horizon
             </h1>
             <p className="mt-3 text-sm leading-relaxed text-zinc-300">
-              Roam Downtown Vice, walk inside Ocean Crown Hotel, Vice Galleria Mall &amp; Vice Mart,
-              cross the Cable-Stayed Bridges to Starfish Estates, climb Emerald Ridge Mountains, or
-              head west to Vice International Airport. Drive sports cars, semi-trucks, buses &amp;
-              superbikes, or pilot helicopters and the Nimbus Business Jet under volumetric skies.
+              Explore a sprawling metro from Ocean Crown Hotel and Downtown Vice through the
+              Emerald Mountain Tunnel into Pinewood Valley, Fort Horizon Military Base, Seaport
+              Freight Docks, and Vice Intl Airport. Switch between melee, 9mm, carbine, shotgun,
+              and scoped sniper while evading police and emergency units.
             </p>
 
             <div className="mt-5 grid grid-cols-2 gap-2.5 rounded-xl border border-white/10 bg-zinc-900/90 p-3.5 text-xs text-zinc-300">
@@ -464,16 +562,16 @@ export default function App() {
                 <span className="font-semibold text-white">Sprint / Jump:</span> Shift / Space
               </div>
               <div>
-                <span className="font-semibold text-white">Combat:</span> Click / F Punch · Q Kick
+                <span className="font-semibold text-white">Weapons:</span> 1–6 / Tab · R Reload
               </div>
               <div>
-                <span className="font-semibold text-white">Dodge / Guard:</span> C Roll · B Block
+                <span className="font-semibold text-white">Aim / Shoot:</span> Right-Click · Click / F
               </div>
               <div>
                 <span className="font-semibold text-white">Drive / Fly:</span> E Enter · Space Lift
               </div>
               <div>
-                <span className="font-semibold text-white">Missions / Horn:</span> M Cycle · G Horn
+                <span className="font-semibold text-white">Dodge / Mission:</span> C Roll · M Cycle
               </div>
             </div>
 
@@ -509,7 +607,32 @@ export default function App() {
               {hud.interiorName ?? hud.district} · {hud.clockTimeStr} · ${hud.cash.toLocaleString()}
             </p>
 
-            <div className="mt-5 flex flex-col gap-2.5">
+            <div className="mt-4 rounded-lg border border-white/10 bg-zinc-900/90 p-2.5">
+              <div className="flex items-center justify-between text-[11px] text-zinc-400 mb-1.5">
+                <span className="font-semibold text-zinc-200">Graphics Quality</span>
+                <span className="font-mono-tabular">
+                  {hud.fps} FPS · {hud.effectiveQuality.toUpperCase()}
+                </span>
+              </div>
+              <div className="grid grid-cols-5 gap-1">
+                {(['auto', 'low', 'medium', 'high', 'ultra'] as GraphicsQualityMode[]).map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    onClick={() => handleSetGraphicsQuality(q)}
+                    className={`rounded py-1 text-[11px] font-semibold capitalize transition-colors cursor-pointer ${
+                      hud.graphicsMode === q
+                        ? 'bg-rose-500 text-white'
+                        : 'bg-zinc-950/70 text-zinc-400 hover:text-white hover:bg-zinc-800'
+                    }`}
+                  >
+                    {q === 'medium' ? 'Med' : q}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="mt-4 flex flex-col gap-2.5">
               <button
                 type="button"
                 onClick={() => updateMode('playing')}
