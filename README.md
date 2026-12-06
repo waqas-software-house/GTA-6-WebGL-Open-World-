@@ -4,7 +4,7 @@
 
 **Designed & Developed by WAQAS SOFTWARE HOUSE**
 
-![Vice Horizon Banner](./assets/banner.png)
+![Vice Horizon Banner](./banner.png)
 
 ![Three.js](https://img.shields.io/badge/Engine-Three.js-black)
 ![WebGL](https://img.shields.io/badge/Rendering-WebGL-red)
