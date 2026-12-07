@@ -36,6 +36,7 @@ interface GameHudProps {
   onSelectWeaponSlot: (slotOneBased: number) => void;
   onReload: () => void;
   onSetGraphicsQuality: (quality: GraphicsQualityMode) => void;
+  onTogglePointerLock: () => void;
   onPause: () => void;
 }
 
@@ -56,6 +57,7 @@ export function GameHud({
   onSelectWeaponSlot,
   onReload,
   onSetGraphicsQuality,
+  onTogglePointerLock,
   onPause,
 }: GameHudProps) {
   const timeOptions: Array<{ id: TimeOfDay; label: string }> = [
@@ -85,11 +87,19 @@ export function GameHud({
       ? 'fly'
       : hud.nearbyVehicleKind === 'motorcycle'
         ? 'ride'
-        : 'drive';
+        : hud.nearbyVehicleKind === 'boat'
+          ? 'pilot'
+          : 'drive';
 
   const { weapon } = hud;
   const showCrosshair = !hud.inVehicle && weapon.isFirearm && !weapon.isSniperScoped;
   const gapPx = Math.round(5 + weapon.crosshairSpread * 380);
+  const crossColor =
+    weapon.targetStatus === 'hostile' || weapon.targetStatus === 'npc'
+      ? 'bg-rose-500'
+      : weapon.targetStatus === 'explosive' || weapon.targetStatus === 'vehicle'
+        ? 'bg-amber-400'
+        : 'bg-white/95';
 
   return (
     <>
@@ -131,27 +141,33 @@ export function GameHud({
         </div>
       )}
 
-      {/* Dynamic Ballistic Crosshair */}
+      {/* Dynamic Ballistic Crosshair (follows independent mouse aim reticle or center when pointer-locked) */}
       {showCrosshair && (
-        <div className="pointer-events-none fixed inset-0 z-10 flex items-center justify-center">
+        <div
+          className="pointer-events-none fixed z-10 -translate-x-1/2 -translate-y-1/2"
+          style={{
+            left: `${weapon.reticleX * 100}%`,
+            top: `${weapon.reticleY * 100}%`,
+          }}
+        >
           <div className="relative h-0 w-0">
             <span
-              className="absolute h-0.5 w-0.5 -translate-x-1/2 -translate-y-1/2 bg-white/95"
+              className={`absolute h-0.5 w-0.5 -translate-x-1/2 -translate-y-1/2 ${crossColor}`}
             />
             <span
-              className="absolute -top-px h-0.5 w-2.5 bg-white/90"
+              className={`absolute -top-px h-0.5 w-2.5 ${crossColor}`}
               style={{ right: `${gapPx}px` }}
             />
             <span
-              className="absolute -top-px h-0.5 w-2.5 bg-white/90"
+              className={`absolute -top-px h-0.5 w-2.5 ${crossColor}`}
               style={{ left: `${gapPx}px` }}
             />
             <span
-              className="absolute -left-px h-2.5 w-0.5 bg-white/90"
+              className={`absolute -left-px h-2.5 w-0.5 ${crossColor}`}
               style={{ bottom: `${gapPx}px` }}
             />
             <span
-              className="absolute -left-px h-2.5 w-0.5 bg-white/90"
+              className={`absolute -left-px h-2.5 w-0.5 ${crossColor}`}
               style={{ top: `${gapPx}px` }}
             />
           </div>
@@ -160,7 +176,13 @@ export function GameHud({
 
       {/* Ballistic Hitmarker */}
       {!hud.inVehicle && hud.hitMarkerTimer > 0 && (
-        <div className="pointer-events-none fixed inset-0 z-20 flex items-center justify-center">
+        <div
+          className="pointer-events-none fixed z-20 -translate-x-1/2 -translate-y-1/2"
+          style={{
+            left: `${weapon.reticleX * 100}%`,
+            top: `${weapon.reticleY * 100}%`,
+          }}
+        >
           <svg
             width="28"
             height="28"
@@ -209,7 +231,12 @@ export function GameHud({
 
           {/* Top-Center: Transient Contextual Prompt / Action Toast */}
           <div className="hidden sm:flex flex-col items-center gap-1">
-            {hud.nearbyVehicleName && !hud.inVehicle && (
+            {hud.interactPrompt && (
+              <div className="rounded-md border border-amber-400/40 bg-zinc-950/90 px-3 py-1 text-xs font-semibold text-amber-200 shadow-sm whitespace-nowrap">
+                Press E · {hud.interactPrompt}
+              </div>
+            )}
+            {!hud.interactPrompt && hud.nearbyVehicleName && !hud.inVehicle && (
               <div className="rounded-md border border-sky-400/30 bg-zinc-950/86 px-3 py-1 text-xs font-medium text-sky-200 shadow-sm whitespace-nowrap">
                 Press E to {nearbyVerb} {hud.nearbyVehicleName}
               </div>
@@ -389,6 +416,20 @@ export function GameHud({
 
                   <button
                     type="button"
+                    onClick={onTogglePointerLock}
+                    className={`flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      weapon.pointerLocked
+                        ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
+                        : 'border-white/12 bg-zinc-900 text-zinc-200 hover:bg-zinc-800'
+                    }`}
+                    title="Toggle 360 Mouse Look Lock (L)"
+                  >
+                    <Compass className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">{weapon.pointerLocked ? '360° Lock' : 'Free Aim [L]'}</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={onToggleMute}
                     className="flex h-8 w-8 items-center justify-center rounded-md border border-white/12 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 transition-colors cursor-pointer shrink-0"
                     aria-label={hud.muted ? 'Unmute Audio' : 'Mute Audio'}
@@ -438,16 +479,23 @@ export function GameHud({
               <div className="pointer-events-auto flex flex-col items-end gap-1.5 rounded-md border border-white/12 bg-zinc-950/86 px-2.5 py-2 shadow-sm">
                 <div className="flex w-full items-center justify-between gap-3">
                   <div className="text-left">
-                    <div className="text-[11px] font-bold tracking-wide text-zinc-100">
-                      {weapon.name}
+                    <div className="flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-zinc-100">
+                      <span>{weapon.name}</span>
+                      {weapon.isCrouching && (
+                        <span className="rounded bg-amber-500/20 border border-amber-400/40 px-1 py-0.5 text-[9px] font-bold leading-none text-amber-300">
+                          CROUCH
+                        </span>
+                      )}
                     </div>
                     {weapon.isFirearm ? (
                       <div className="text-[10px] text-zinc-400">
-                        {weapon.isReloading ? 'Reloading...' : 'RMB Aim · Click/F Fire · R Reload'}
+                        {weapon.isReloading
+                          ? 'Reloading...'
+                          : 'Mouse Aim · LMB Fire · RMB Zoom · L 360° · R Reload'}
                       </div>
                     ) : (
                       <div className="text-[10px] text-zinc-400">
-                        Melee · Click/F Attack · Q Kick
+                        Melee · Click/F Attack · Q Kick · X Crouch
                       </div>
                     )}
                   </div>

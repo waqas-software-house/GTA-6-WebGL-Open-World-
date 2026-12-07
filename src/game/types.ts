@@ -9,7 +9,7 @@ export type GameMode = 'menu' | 'playing' | 'paused';
 export type GraphicsTier = 'low' | 'medium' | 'high' | 'ultra';
 export type GraphicsQualityMode = 'auto' | GraphicsTier;
 
-export type VehicleKind = 'car' | 'motorcycle' | 'truck' | 'bus' | 'helicopter' | 'airplane';
+export type VehicleKind = 'car' | 'motorcycle' | 'truck' | 'bus' | 'helicopter' | 'airplane' | 'boat';
 
 export type VehicleRole = 'civilian' | 'police' | 'ambulance' | 'firetruck' | 'military';
 
@@ -89,6 +89,8 @@ export interface InputState {
   reloadPressed: boolean;
   weaponSlotPressed: number; // -1 when idle, 0..5 to select weapon slot
   nextWeaponPressed: boolean;
+  crouchHeld: boolean;
+  crouchTogglePressed: boolean;
   // Virtual joystick analog vector (-1..1)
   joyX: number;
   joyY: number;
@@ -97,6 +99,10 @@ export interface InputState {
   lookDeltaX: number;
   lookDeltaY: number;
   zoomDelta: number;
+  // Independent screen-space aiming reticle (-1..1 NDC) and pointer-lock state
+  aimNdcX: number;
+  aimNdcY: number;
+  pointerLocked: boolean;
 }
 
 export interface AABB {
@@ -135,6 +141,11 @@ export interface VehicleData {
   wheels: THREE.Object3D[];
   frontPivots: THREE.Object3D[];
   steeringWheel?: THREE.Object3D;
+  driverDoorPivot?: THREE.Object3D;
+  driverSeat?: THREE.Vector3;
+  doorOpenTimer?: number;
+  npcDriverMesh?: THREE.Object3D;
+  watercraft?: boolean;
   mainRotor?: THREE.Object3D;
   tailRotor?: THREE.Object3D;
   propellers?: THREE.Object3D[];
@@ -191,6 +202,9 @@ export interface NpcData {
   isPolice: boolean;
   isMilitary?: boolean;
   isMedic?: boolean;
+  role?: 'pedestrian' | 'bench' | 'shopkeeper' | 'chat';
+  seatPos?: THREE.Vector3;
+  talkTimer?: number;
   weapon: WeaponId;
   fireCooldown: number;
   hitFlash: number;
@@ -237,6 +251,7 @@ export interface MinimapEntity {
     | 'bus'
     | 'helicopter'
     | 'airplane'
+    | 'boat'
     | 'police_car'
     | 'emergency'
     | 'military'
@@ -259,8 +274,13 @@ export interface WeaponHudState {
   isReloading: boolean;
   reloadProgress: number;
   isAiming: boolean;
+  isCrouching: boolean;
   isSniperScoped: boolean;
   crosshairSpread: number;
+  reticleX: number;
+  reticleY: number;
+  pointerLocked: boolean;
+  targetStatus: 'none' | 'hostile' | 'npc' | 'vehicle' | 'explosive';
   slots: WeaponSlotState[];
 }
 
@@ -280,6 +300,9 @@ export interface HudSnapshot {
   nearbyVehicleKind: VehicleKind | null;
   district: string;
   interiorName: string | null;
+  interactPrompt: string | null;
+  ownedProperties: string[];
+  outfitIndex: number;
   comboCount: number;
   actionLabel: string;
   playerX: number;

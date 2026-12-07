@@ -34,6 +34,10 @@ export function getInteriorAt(x: number, z: number): string | null {
   if (x >= -207 && x <= -184 && z >= 122 && z <= 188) return 'Vice Intl Terminal Concourse';
   if (x >= -364 && x <= -336 && z >= -346 && z <= -324) return 'Fort Horizon Command Bunker';
   if (x >= -44 && x <= -22 && z >= -408 && z <= -386) return 'Pinewood Route Diner';
+  if (x >= -49 && x <= -27 && z >= -99 && z <= -77) return 'VCPD Downtown Precinct';
+  if (x >= 16 && x <= 44 && z >= 73 && z <= 94) return 'Vice General ER Lobby';
+  if (x >= -49 && x <= -35 && z >= 154 && z <= 166) return 'Starfish Estates Villa';
+  if (x >= -50 && x <= -31 && z >= 32 && z <= 50) return 'Vice Auto Customs Bay';
   return null;
 }
 
@@ -275,16 +279,20 @@ export interface OceanUniforms {
   uSunColor: { value: THREE.Color };
 }
 
+export interface AsphaltUniforms {
+  uWetness: { value: number };
+}
+
 export function buildContinuousTerrainAndOcean(
   root: THREE.Group,
   textures: ProceduralTextureSet,
   isSoftwareGl: boolean,
-): { oceanUniforms: OceanUniforms; asphaltMat: THREE.MeshStandardMaterial } {
+): { oceanUniforms: OceanUniforms; asphaltMat: THREE.MeshStandardMaterial; asphaltUniforms: AsphaltUniforms } {
   // 1. Massive 2,400m x 2,400m Continuous Terrain with Tri-Planar Biome Blending
   const terrainW = 2400;
   const terrainD = 2400;
-  const segX = isSoftwareGl ? 108 : 200;
-  const segZ = isSoftwareGl ? 108 : 200;
+  const segX = isSoftwareGl ? 88 : 128;
+  const segZ = isSoftwareGl ? 88 : 128;
   const tGeo = new THREE.PlaneGeometry(terrainW, terrainD, segX, segZ);
   tGeo.rotateX(-Math.PI / 2);
 
@@ -332,7 +340,7 @@ export function buildContinuousTerrainAndOcean(
     vertexColors: true,
     map: textures.grassMap,
     normalMap: textures.rockNormal,
-    normalScale: new THREE.Vector2(0.45, 0.45),
+    normalScale: new THREE.Vector2(0.55, 0.55),
     roughness: 0.9,
     metalness: 0.03,
   });
@@ -359,39 +367,58 @@ export function buildContinuousTerrainAndOcean(
        uniform sampler2D uAsphaltMap;
        varying vec3 vTerrainWorldPos;
        varying vec3 vTerrainWorldNorm;\n` +
-      shader.fragmentShader.replace(
-        '#include <map_fragment>',
-        `
-         vec3 nAbs = abs(normalize(vTerrainWorldNorm));
-         float slopeSteep = 1.0 - smoothstep(0.68, 0.88, clamp(vTerrainWorldNorm.y, 0.0, 1.0));
-         float elevRock = smoothstep(0.25, 0.72, vColor.b);
-         float rockMask = clamp(max(slopeSteep, elevRock), 0.0, 1.0);
+      shader.fragmentShader
+        .replace(
+          '#include <map_fragment>',
+          `
+           vec3 nAbs = abs(normalize(vTerrainWorldNorm));
+           float slopeSteep = 1.0 - smoothstep(0.66, 0.88, clamp(vTerrainWorldNorm.y, 0.0, 1.0));
+           float elevRock = smoothstep(0.22, 0.7, vColor.b);
+           float rockMask = clamp(max(slopeSteep, elevRock), 0.0, 1.0);
 
-         vec2 grassUv = vTerrainWorldPos.xz * 0.055;
-         vec2 sandUv = vTerrainWorldPos.xz * 0.048;
-         vec2 rockUvX = vTerrainWorldPos.zy * 0.04;
-         vec2 rockUvZ = vTerrainWorldPos.xy * 0.04;
-         vec2 rockUvY = vTerrainWorldPos.xz * 0.038;
+           vec2 grassUv = vTerrainWorldPos.xz * 0.055;
+           vec3 grassDetail = texture2D(uGrassMap, grassUv).rgb;
+           vec3 macroVar = mix(vec3(0.84, 0.88, 0.78), vec3(1.06, 1.04, 0.96), sin(vTerrainWorldPos.x * 0.025) * cos(vTerrainWorldPos.z * 0.025) * 0.5 + 0.5);
+           vec3 biomeCol = grassDetail * macroVar * 0.92;
 
-         vec3 grassTex = texture2D(uGrassMap, grassUv).rgb;
-         vec3 sandTex = texture2D(uSandMap, sandUv).rgb;
-         vec3 rockTex = (
-           texture2D(uRockMap, rockUvX).rgb * nAbs.x +
-           texture2D(uRockMap, rockUvY).rgb * nAbs.y +
-           texture2D(uRockMap, rockUvZ).rgb * nAbs.z
-         ) / max(0.001, nAbs.x + nAbs.y + nAbs.z);
+           if (rockMask > 0.02) {
+             vec2 rockUvX = vTerrainWorldPos.zy * 0.042;
+             vec2 rockUvZ = vTerrainWorldPos.xy * 0.042;
+             vec2 rockUvY = vTerrainWorldPos.xz * 0.04;
+             vec3 rockTex = (
+               texture2D(uRockMap, rockUvX).rgb * nAbs.x +
+               texture2D(uRockMap, rockUvY).rgb * nAbs.y +
+               texture2D(uRockMap, rockUvZ).rgb * nAbs.z
+             ) / max(0.001, nAbs.x + nAbs.y + nAbs.z);
+             float strata = 0.88 + 0.16 * sin(vTerrainWorldPos.y * 1.45 + vTerrainWorldPos.x * 0.06);
+             rockTex *= strata;
+             float alpineSnow = smoothstep(33.0, 50.0, vTerrainWorldPos.y) * smoothstep(0.55, 0.85, vTerrainWorldNorm.y);
+             rockTex = mix(rockTex, vec3(0.82, 0.85, 0.9), alpineSnow * 0.58);
+             biomeCol = mix(biomeCol, rockTex * 0.96, rockMask);
+           }
 
-         float alpineSnow = smoothstep(34.0, 52.0, vTerrainWorldPos.y) * smoothstep(0.55, 0.85, vTerrainWorldNorm.y);
-         rockTex = mix(rockTex, vec3(0.78, 0.80, 0.84), alpineSnow * 0.55);
+           float wetSand = 0.0;
+           if (vColor.g > 0.02) {
+             vec3 sandTex = texture2D(uSandMap, vTerrainWorldPos.xz * 0.052).rgb;
+             wetSand = smoothstep(104.0, 114.5, vTerrainWorldPos.x) * vColor.g;
+             sandTex = mix(sandTex, sandTex * vec3(0.58, 0.54, 0.48), wetSand * 0.75);
+             biomeCol = mix(biomeCol, sandTex, vColor.g);
+           }
+           if (vColor.r > 0.02) {
+             vec3 roadCol = texture2D(uAsphaltMap, vTerrainWorldPos.xz * 0.08).rgb;
+             biomeCol = mix(biomeCol, roadCol, vColor.r);
+           }
 
-         vec3 biomeCol = mix(grassTex * 0.92, rockTex * 0.95, rockMask);
-         biomeCol = mix(biomeCol, sandTex, vColor.g);
-         vec3 roadCol = texture2D(uAsphaltMap, vTerrainWorldPos.xz * 0.08).rgb;
-         biomeCol = mix(biomeCol, roadCol, vColor.r);
-
-         diffuseColor.rgb = biomeCol;
-        `,
-      );
+           diffuseColor.rgb = biomeCol;
+          `,
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+           float shoreWet = smoothstep(105.0, 115.0, vTerrainWorldPos.x) * vColor.g;
+           roughnessFactor = mix(roughnessFactor, 0.18, shoreWet * 0.85);
+          `,
+        );
     shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>', '');
   };
 
@@ -401,15 +428,49 @@ export function buildContinuousTerrainAndOcean(
   terrainMesh.castShadow = false;
   root.add(terrainMesh);
 
-  // 2. Expanded Metro Asphalt Ground Beds, Military Tarmac & Highways
+  // 2. Expanded Metro Asphalt Ground Beds, Military Tarmac & Highways with Rain Puddle Specular
+  const asphaltUniforms: AsphaltUniforms = {
+    uWetness: { value: 0.08 },
+  };
   const asphaltMat = new THREE.MeshStandardMaterial({
     map: textures.asphaltMap,
     normalMap: textures.asphaltNormal,
-    normalScale: new THREE.Vector2(0.5, 0.5),
+    normalScale: new THREE.Vector2(0.55, 0.55),
     roughnessMap: textures.asphaltRoughness,
     roughness: 0.84,
-    metalness: 0.08,
+    metalness: 0.1,
+    envMapIntensity: 1.3,
   });
+
+  asphaltMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uWetness = asphaltUniforms.uWetness;
+    shader.vertexShader =
+      `varying vec3 vAspWorldPos;\n` +
+      shader.vertexShader.replace(
+        '#include <worldpos_vertex>',
+        `#include <worldpos_vertex>
+         vAspWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`,
+      );
+    shader.fragmentShader =
+      `uniform float uWetness;\nvarying vec3 vAspWorldPos;\n` +
+      shader.fragmentShader
+        .replace(
+          '#include <map_fragment>',
+          `#include <map_fragment>
+           float puddleMacro = sin(vAspWorldPos.x * 0.11) * cos(vAspWorldPos.z * 0.095) + 0.5 * sin((vAspWorldPos.x + vAspWorldPos.z) * 0.23);
+           float puddleMask = smoothstep(0.08, 0.65, puddleMacro) * uWetness;
+           float dampFilm = smoothstep(0.02, 0.85, uWetness);
+           diffuseColor.rgb *= mix(1.0, 0.52, max(dampFilm * 0.48, puddleMask * 0.85));
+          `,
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+           float wPuddle = smoothstep(0.08, 0.65, sin(vAspWorldPos.x * 0.11) * cos(vAspWorldPos.z * 0.095) + 0.5 * sin((vAspWorldPos.x + vAspWorldPos.z) * 0.23)) * uWetness;
+           roughnessFactor = mix(roughnessFactor, 0.04, clamp(wPuddle * 1.1 + uWetness * 0.35, 0.0, 0.96));
+          `,
+        );
+  };
 
   // North Metro + Midtown + Westgate
   const northMetroAsphalt = new THREE.Mesh(new THREE.PlaneGeometry(355, 304), asphaltMat);
@@ -482,21 +543,18 @@ export function buildContinuousTerrainAndOcean(
   mRoadMesh.receiveShadow = !isSoftwareGl;
   root.add(mRoadMesh);
 
-  // 3. Photorealistic Animated Ocean & Extended Canal Water
+  // 3. Photorealistic Animated Ocean & Extended Canal Water with Subsurface Scatter & Fresnel
   const oceanUniforms: OceanUniforms = {
     uTime: { value: 0 },
     uSkyHorizon: { value: new THREE.Color(0x9bd3f2) },
     uSunDir: { value: new THREE.Vector3(0.6, 0.35, -0.5).normalize() },
     uSunColor: { value: new THREE.Color(0xffe0b0) },
   };
-  const oceanMat = new THREE.MeshPhysicalMaterial({
+  const oceanMat = new THREE.MeshStandardMaterial({
     color: 0x07526c,
-    roughness: 0.07,
-    metalness: 0.14,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.06,
-    transparent: true,
-    opacity: 0.92,
+    roughness: 0.055,
+    metalness: 0.22,
+    envMapIntensity: 1.45,
   });
 
   oceanMat.onBeforeCompile = (shader) => {
@@ -506,7 +564,7 @@ export function buildContinuousTerrainAndOcean(
     shader.uniforms.uSunColor = oceanUniforms.uSunColor;
 
     shader.vertexShader =
-      `uniform float uTime;\nvarying vec3 vWaterWorldPos;\n` +
+      `uniform float uTime;\nvarying vec3 vWaterWorldPos;\nvarying float vWaveCrest;\n` +
       shader.vertexShader
         .replace(
           '#include <begin_vertex>',
@@ -514,8 +572,10 @@ export function buildContinuousTerrainAndOcean(
            vec4 wTmp = modelMatrix * vec4(transformed, 1.0);
            float w1 = sin(wTmp.x * 0.13 + uTime * 1.95) * 0.22;
            float w2 = cos(wTmp.z * 0.11 + uTime * 1.4) * 0.16;
-           float w3 = sin((wTmp.x + wTmp.z) * 0.22 - uTime * 2.4) * 0.08;
-           transformed.z += w1 + w2 + w3;`,
+           float w3 = sin((wTmp.x + wTmp.z) * 0.22 - uTime * 2.4) * 0.09;
+           float totalW = w1 + w2 + w3;
+           transformed.z += totalW;
+           vWaveCrest = clamp((totalW + 0.25) * 1.25, 0.0, 1.0);`,
         )
         .replace(
           '#include <worldpos_vertex>',
@@ -528,47 +588,61 @@ export function buildContinuousTerrainAndOcean(
        uniform vec3 uSkyHorizon;
        uniform vec3 uSunDir;
        uniform vec3 uSunColor;
-       varying vec3 vWaterWorldPos;\n` +
+       varying vec3 vWaterWorldPos;
+       varying float vWaveCrest;\n` +
       shader.fragmentShader.replace(
         '#include <color_fragment>',
         `#include <color_fragment>
          float wx = vWaterWorldPos.x;
          float wz = vWaterWorldPos.z;
-         float rX = cos(wx * 0.52 + uTime * 2.4) * 0.14 + sin(wz * 0.85 - uTime * 1.9) * 0.09;
-         float rZ = sin(wz * 0.58 + uTime * 2.1) * 0.14 + cos(wx * 0.92 + uTime * 1.6) * 0.09;
+         float rX = cos(wx * 0.52 + uTime * 2.4) * 0.14 + sin(wz * 0.95 - uTime * 2.0) * 0.09 + cos((wx - wz) * 1.85 + uTime * 3.1) * 0.045;
+         float rZ = sin(wz * 0.58 + uTime * 2.1) * 0.14 + cos(wx * 1.02 + uTime * 1.7) * 0.09 + sin((wx + wz) * 1.7 - uTime * 2.8) * 0.045;
          vec3 waveN = normalize(vec3(rX, 1.0, rZ));
          vec3 viewDirW = normalize(cameraPosition - vWaterWorldPos);
+         vec3 sunDirN = normalize(uSunDir);
          float fresnel = pow(1.0 - clamp(dot(viewDirW, waveN), 0.0, 1.0), 4.2);
 
-         float shallow = 1.0 - smoothstep(106.0, 175.0, wx);
-         vec3 deepCol = vec3(0.015, 0.14, 0.25);
-         vec3 shallowCol = vec3(0.05, 0.42, 0.48);
-         vec3 waterBody = mix(deepCol, shallowCol, shallow * 0.78);
+         float shallow = 1.0 - smoothstep(106.0, 182.0, wx);
+         vec3 deepCol = vec3(0.012, 0.11, 0.22);
+         vec3 shallowCol = vec3(0.045, 0.44, 0.50);
+         vec3 waterBody = mix(deepCol, shallowCol, shallow * 0.82);
 
-         vec3 halfVec = normalize(normalize(uSunDir) + viewDirW);
-         float specGlint = pow(max(dot(waveN, halfVec), 0.0), 160.0) * 1.65;
+         // Subsurface wave-crest turquoise translucency when backlit by sun
+         float backScatter = pow(max(dot(viewDirW, -sunDirN), 0.0), 3.0) * vWaveCrest;
+         waterBody += vec3(0.04, 0.38, 0.36) * backScatter * 0.62;
+
+         vec3 halfVec = normalize(sunDirN + viewDirW);
+         float specGlint = pow(max(dot(waveN, halfVec), 0.0), 190.0) * 1.85;
+         float broadSheen = pow(max(dot(waveN, halfVec), 0.0), 22.0) * 0.14;
 
          float shoreDist = abs(wx - 113.0);
-         float surfWave = sin(shoreDist * 0.7 - uTime * 2.6 + sin(wz * 0.14) * 1.5);
-         float foamMask = (1.0 - smoothstep(1.5, 11.5, shoreDist)) * smoothstep(0.25, 0.85, surfWave);
+         float foamMask = 0.0;
+         if (shoreDist < 14.0) {
+           float surfWave = sin(shoreDist * 0.72 - uTime * 2.6 + sin(wz * 0.14) * 1.6);
+           float microNoise = sin(wz * 1.3 + wx * 0.9) * 0.5 + 0.5;
+           foamMask = (1.0 - smoothstep(1.2, 13.5, shoreDist)) * smoothstep(0.18, 0.84, surfWave) * (0.65 + 0.35 * microNoise);
+         }
 
-         vec3 reflWater = mix(waterBody, uSkyHorizon * 0.92, clamp(fresnel * 0.85 + 0.08, 0.0, 0.92));
-         reflWater += uSunColor * specGlint;
-         reflWater = mix(reflWater, vec3(0.92, 0.96, 1.0), clamp(foamMask * 0.68, 0.0, 0.75));
+         vec3 reflWater = mix(waterBody, uSkyHorizon * 0.95, clamp(fresnel * 0.88 + 0.07, 0.0, 0.94));
+         reflWater += uSunColor * (specGlint + broadSheen);
+         reflWater = mix(reflWater, vec3(0.94, 0.97, 1.0), clamp(foamMask * 0.72, 0.0, 0.78));
          diffuseColor.rgb = reflWater;
         `,
       );
   };
 
-  const oceanMesh = new THREE.Mesh(new THREE.PlaneGeometry(1400, 2400, 72, 84), oceanMat);
+  const oceanMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(1400, 2400, isSoftwareGl ? 32 : 48, isSoftwareGl ? 40 : 56),
+    oceanMat,
+  );
   oceanMesh.rotation.x = -Math.PI / 2;
   oceanMesh.position.set(810, -0.22, -40);
   root.add(oceanMesh);
 
-  const canalWater = new THREE.Mesh(new THREE.PlaneGeometry(400, 29, 36, 8), oceanMat);
+  const canalWater = new THREE.Mesh(new THREE.PlaneGeometry(400, 29, 24, 4), oceanMat);
   canalWater.rotation.x = -Math.PI / 2;
   canalWater.position.set(-70, -0.24, 132);
   root.add(canalWater);
 
-  return { oceanUniforms, asphaltMat };
+  return { oceanUniforms, asphaltMat, asphaltUniforms };
 }

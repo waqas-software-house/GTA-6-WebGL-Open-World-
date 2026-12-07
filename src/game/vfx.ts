@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 
-type BurstKind = 'ring' | 'spark' | 'smoke' | 'fireball' | 'debris' | 'scorch';
-type GeoBucket = 'ring' | 'spark' | 'puff' | 'debris' | 'scorch';
+type BurstKind = 'ring' | 'spark' | 'smoke' | 'fireball' | 'debris' | 'scorch' | 'shell';
+type GeoBucket = 'ring' | 'spark' | 'puff' | 'debris' | 'scorch' | 'shell';
 
 interface PooledBurst {
   mesh: THREE.Mesh;
@@ -50,10 +50,15 @@ export class VfxPool {
 
   private ringGeo: THREE.RingGeometry;
   private sparkGeo: THREE.OctahedronGeometry;
-  private puffGeo: THREE.IcosahedronGeometry;
+  private puffGeo: THREE.BufferGeometry;
   private debrisGeo: THREE.BoxGeometry;
-  private scorchGeo: THREE.CircleGeometry;
+  private scorchGeo: THREE.PlaneGeometry;
   private tracerGeo: THREE.BoxGeometry;
+  private shellGeo: THREE.CylinderGeometry;
+
+  private smokePuffTex: THREE.CanvasTexture;
+  private fireGlowTex: THREE.CanvasTexture;
+  private scorchTex: THREE.CanvasTexture;
 
   private flashLight: THREE.PointLight;
   private flashLife = 0;
@@ -63,15 +68,93 @@ export class VfxPool {
   private readonly tmpVec = new THREE.Vector3();
   private readonly tmpDir = new THREE.Vector3();
 
+  private createSoftRadialTex(innerHex: string, midHex: string, edgeHex: string, ragged = false): THREE.CanvasTexture {
+    const size = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, size, size);
+
+    const cx = size * 0.5;
+    const grad = ctx.createRadialGradient(cx, cx, 2, cx, cx, cx);
+    grad.addColorStop(0, innerHex);
+    grad.addColorStop(0.42, midHex);
+    grad.addColorStop(1, edgeHex);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+
+    if (ragged) {
+      // Soft wispy organic cloud lobes
+      for (let i = 0; i < 9; i++) {
+        const a = (i / 9) * Math.PI * 2;
+        const dist = 16 + (i % 3) * 8;
+        const lx = cx + Math.cos(a) * dist;
+        const ly = cx + Math.sin(a) * dist;
+        const lg = ctx.createRadialGradient(lx, ly, 2, lx, ly, 36);
+        lg.addColorStop(0, innerHex);
+        lg.addColorStop(0.5, midHex);
+        lg.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = lg;
+        ctx.fillRect(0, 0, size, size);
+      }
+    }
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  private createCrossedPuffGeo(): THREE.BufferGeometry {
+    // 3 intersecting alpha-feathered planes at 60-degree offsets -> volumetric puff from all angles
+    const positions: number[] = [];
+    const normals: number[] = [];
+    const uvs: number[] = [];
+    const indices: number[] = [];
+    const half = 0.56;
+    const angles = [0, Math.PI / 3, (Math.PI * 2) / 3];
+    for (let p = 0; p < 3; p++) {
+      const cos = Math.cos(angles[p]);
+      const sin = Math.sin(angles[p]);
+      const base = p * 4;
+      const corners = [
+        [-half, -half],
+        [half, -half],
+        [half, half],
+        [-half, half],
+      ];
+      for (let c = 0; c < 4; c++) {
+        const [x, y] = corners[c];
+        positions.push(x * cos, y, x * sin);
+        normals.push(-sin, 0, cos);
+      }
+      uvs.push(0, 0, 1, 0, 1, 1, 0, 1);
+      indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    return geo;
+  }
+
   constructor(scene: THREE.Scene) {
     this.scene = scene;
-    this.ringGeo = new THREE.RingGeometry(0.14, 0.28, 18);
+    this.smokePuffTex = this.createSoftRadialTex('rgba(255,255,255,0.92)', 'rgba(220,220,225,0.45)', 'rgba(200,200,205,0)', true);
+    this.fireGlowTex = this.createSoftRadialTex('rgba(255,255,255,1.0)', 'rgba(255,180,90,0.68)', 'rgba(255,70,0,0)', true);
+    this.scorchTex = this.createSoftRadialTex('rgba(10,10,12,0.92)', 'rgba(18,18,22,0.52)', 'rgba(18,18,22,0)', true);
+
+    this.ringGeo = new THREE.RingGeometry(0.14, 0.28, 22);
     this.sparkGeo = new THREE.OctahedronGeometry(0.08, 0);
-    this.puffGeo = new THREE.IcosahedronGeometry(0.42, 1);
+    this.puffGeo = this.createCrossedPuffGeo();
     this.debrisGeo = new THREE.BoxGeometry(0.24, 0.16, 0.32);
-    this.scorchGeo = new THREE.CircleGeometry(1, 18);
+    this.scorchGeo = new THREE.PlaneGeometry(2.1, 2.1);
     this.scorchGeo.rotateX(-Math.PI / 2);
     this.tracerGeo = new THREE.BoxGeometry(0.036, 0.036, 1.0);
+    this.shellGeo = new THREE.CylinderGeometry(0.009, 0.009, 0.032, 6);
+    this.shellGeo.rotateZ(Math.PI / 2);
 
     this.flashLight = new THREE.PointLight(0xffb84d, 0, 32, 1.6);
     this.scene.add(this.flashLight);
@@ -104,10 +187,12 @@ export class VfxPool {
       for (let i = 0; i < count; i++) {
         const mat = new THREE.MeshBasicMaterial({
           color: 0xffffff,
+          map: bucket === 'puff' ? this.smokePuffTex : bucket === 'scorch' ? this.scorchTex : null,
           transparent: true,
           opacity: 1,
+          alphaTest: bucket === 'puff' || bucket === 'scorch' ? 0.01 : 0,
           depthWrite: bucket === 'debris',
-          side: doubleSide ? THREE.DoubleSide : THREE.FrontSide,
+          side: doubleSide || bucket === 'puff' ? THREE.DoubleSide : THREE.FrontSide,
         });
         const mesh = new THREE.Mesh(geo, mat);
         mesh.visible = false;
@@ -134,10 +219,11 @@ export class VfxPool {
 
     // Fixed capacity object pools per geometry (zero alloc/dispose during combat!)
     addBurstSlots('spark', this.sparkGeo, 96);
-    addBurstSlots('puff', this.puffGeo, 96);
+    addBurstSlots('puff', this.puffGeo, 96, true);
     addBurstSlots('debris', this.debrisGeo, 42);
     addBurstSlots('ring', this.ringGeo, 18, true);
     addBurstSlots('scorch', this.scorchGeo, 18);
+    addBurstSlots('shell', this.shellGeo, 36);
   }
 
   private acquireBurst(bucket: GeoBucket): PooledBurst {
@@ -153,6 +239,13 @@ export class VfxPool {
       }
     }
     return oldest!;
+  }
+
+  private setPuffMap(b: PooledBurst, tex: THREE.CanvasTexture): void {
+    if (b.mat.map !== tex) {
+      b.mat.map = tex;
+      b.mat.needsUpdate = true;
+    }
   }
 
   public flashLightAt(pos: THREE.Vector3, colorHex = 0xffc15e, intensity = 7.5, distance = 16, duration = 0.065): void {
@@ -196,6 +289,56 @@ export class VfxPool {
     slot.end.copy(end);
     slot.maxLife = THREE.MathUtils.clamp(dist / 240, 0.035, 0.16);
     slot.life = slot.maxLife;
+  }
+
+  public spawnShellCasing(pos: THREE.Vector3, rightDir: THREE.Vector3, upDir: THREE.Vector3, isShotgun = false): void {
+    const shell = this.acquireBurst('shell');
+    shell.active = true;
+    shell.kind = 'shell';
+    shell.mat.color.setHex(isShotgun ? 0xdc2626 : 0xeab308);
+    shell.mat.blending = THREE.NormalBlending;
+    shell.baseOpacity = 1;
+    shell.mat.opacity = 1;
+    shell.mesh.position.copy(pos);
+    shell.mesh.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, 0);
+    shell.startScale = isShotgun ? 1.45 : 1.0;
+    shell.endScale = isShotgun ? 1.3 : 0.85;
+    shell.mesh.scale.setScalar(shell.startScale);
+    shell.mesh.visible = true;
+
+    const sideSpd = 2.0 + Math.random() * 1.4;
+    const upSpd = 1.9 + Math.random() * 1.1;
+    shell.vel.set(
+      rightDir.x * sideSpd + upDir.x * upSpd + (Math.random() - 0.5) * 0.4,
+      rightDir.y * sideSpd + upDir.y * upSpd,
+      rightDir.z * sideSpd + upDir.z * upSpd + (Math.random() - 0.5) * 0.4,
+    );
+    shell.rotVel.set((Math.random() - 0.5) * 28, (Math.random() - 0.5) * 28, (Math.random() - 0.5) * 28);
+    shell.life = 1.65;
+    shell.maxLife = 1.65;
+    shell.gravity = 11.5;
+  }
+
+  public spawnMuzzleSmoke(pos: THREE.Vector3, dir: THREE.Vector3, scale = 0.24): void {
+    const slot = this.acquireBurst('puff');
+    slot.active = true;
+    slot.kind = 'smoke';
+    this.setPuffMap(slot, this.smokePuffTex);
+    slot.mat.color.setHex(0xd4d4d8);
+    slot.mat.blending = THREE.NormalBlending;
+    slot.baseOpacity = 0.38;
+    slot.mat.opacity = 0.38;
+    slot.mesh.position.copy(pos);
+    slot.mesh.rotation.set(0, Math.random() * Math.PI, 0);
+    slot.startScale = scale * 0.65;
+    slot.endScale = scale * 2.5;
+    slot.mesh.scale.setScalar(slot.startScale);
+    slot.mesh.visible = true;
+    slot.life = 0.42;
+    slot.maxLife = 0.42;
+    slot.vel.set(dir.x * 2.2 + (Math.random() - 0.5) * 0.4, 0.9 + Math.random() * 0.5, dir.z * 2.2 + (Math.random() - 0.5) * 0.4);
+    slot.rotVel.set(0.8, 1.8, 0);
+    slot.gravity = -0.7;
   }
 
   public spawnPunchImpact(pos: THREE.Vector3, colorHex = 0xfef08a): void {
@@ -272,6 +415,7 @@ export class VfxPool {
       const slot = this.acquireBurst(usePuff ? 'puff' : 'spark');
       slot.active = true;
       slot.kind = usePuff ? 'smoke' : 'spark';
+      if (usePuff) this.setPuffMap(slot, this.smokePuffTex);
       slot.mat.color.setHex(i % 2 === 0 ? primaryColor : secondaryColor);
       slot.mat.blending = THREE.NormalBlending;
       slot.baseOpacity = surface === 'concrete' ? 0.68 : 0.95;
@@ -321,24 +465,25 @@ export class VfxPool {
     const slot = this.acquireBurst('puff');
     slot.active = true;
     slot.kind = 'smoke';
-    slot.mat.color.setHex(dark ? 0x1f242b : 0xb8c2cc);
+    this.setPuffMap(slot, this.smokePuffTex);
+    slot.mat.color.setHex(dark ? 0x20252d : 0xc0cad4);
     slot.mat.blending = THREE.NormalBlending;
-    slot.baseOpacity = dark ? 0.6 : 0.44;
+    slot.baseOpacity = dark ? 0.64 : 0.46;
     slot.mat.opacity = slot.baseOpacity;
     slot.mesh.position.set(
       pos.x + (Math.random() - 0.5) * 0.45,
       pos.y + 0.12,
       pos.z + (Math.random() - 0.5) * 0.45,
     );
-    slot.mesh.rotation.set(0, 0, 0);
-    slot.startScale = 0.55 * scale;
-    slot.endScale = 2.6 * scale;
+    slot.mesh.rotation.set(0, Math.random() * Math.PI, 0);
+    slot.startScale = 0.65 * scale;
+    slot.endScale = 2.8 * scale;
     slot.mesh.scale.setScalar(slot.startScale);
     slot.mesh.visible = true;
     slot.life = 1.4 + Math.random() * 0.6;
     slot.maxLife = 2.0;
     slot.vel.set((Math.random() - 0.5) * 1.1, 2.5 + Math.random() * 1.4, (Math.random() - 0.5) * 1.1);
-    slot.rotVel.set(Math.random(), Math.random(), 0);
+    slot.rotVel.set(0.4, 0.9, 0);
     slot.gravity = -0.6;
   }
 
@@ -350,20 +495,21 @@ export class VfxPool {
     const core = this.acquireBurst('puff');
     core.active = true;
     core.kind = 'fireball';
+    this.setPuffMap(core, this.fireGlowTex);
     core.mat.color.setHex(0xffd275);
     core.mat.blending = THREE.AdditiveBlending;
-    core.baseOpacity = 0.96;
-    core.mat.opacity = 0.96;
+    core.baseOpacity = 0.98;
+    core.mat.opacity = 0.98;
     core.mesh.position.copy(pos);
-    core.mesh.rotation.set(0, 0, 0);
-    core.startScale = 1.2 * intensity;
-    core.endScale = radius * 1.35;
+    core.mesh.rotation.set(0, Math.random() * Math.PI, 0);
+    core.startScale = 1.4 * intensity;
+    core.endScale = radius * 1.45;
     core.mesh.scale.setScalar(core.startScale);
     core.mesh.visible = true;
     core.life = 0.48;
     core.maxLife = 0.48;
     core.vel.set(0, 2.2, 0);
-    core.rotVel.set(1.5, 2.0, 0.8);
+    core.rotVel.set(0.5, 1.4, 0.4);
     core.gravity = -1.5;
 
     // 2. Secondary orange-red billows
@@ -371,10 +517,11 @@ export class VfxPool {
       const f = this.acquireBurst('puff');
       f.active = true;
       f.kind = 'fireball';
+      this.setPuffMap(f, this.fireGlowTex);
       f.mat.color.setHex(i % 2 === 0 ? 0xff6b1a : 0xff3d00);
       f.mat.blending = THREE.NormalBlending;
-      f.baseOpacity = 0.88;
-      f.mat.opacity = 0.88;
+      f.baseOpacity = 0.9;
+      f.mat.opacity = 0.9;
       f.mesh.position.set(
         pos.x + (Math.random() - 0.5) * 1.8,
         pos.y + 0.4 + Math.random() * 0.8,
@@ -553,10 +700,11 @@ export class VfxPool {
         const flame = this.acquireBurst('puff');
         flame.active = true;
         flame.kind = 'fireball';
+        this.setPuffMap(flame, this.fireGlowTex);
         flame.mat.color.setHex(Math.random() > 0.35 ? 0xff7b1c : 0xffd166);
         flame.mat.blending = THREE.AdditiveBlending;
-        flame.baseOpacity = 0.85;
-        flame.mat.opacity = 0.85;
+        flame.baseOpacity = 0.88;
+        flame.mat.opacity = 0.88;
         flame.mesh.position.set(fx, fy + 0.24, fz);
         flame.mesh.rotation.set(0, 0, 0);
         flame.startScale = 0.55;
@@ -597,16 +745,17 @@ export class VfxPool {
       b.vel.y -= b.gravity * dt;
       b.mesh.position.addScaledVector(b.vel, dt);
 
-      if (b.kind === 'debris') {
+      if (b.kind === 'debris' || b.kind === 'shell') {
         b.mesh.rotation.x += b.rotVel.x * dt;
         b.mesh.rotation.y += b.rotVel.y * dt;
         b.mesh.rotation.z += b.rotVel.z * dt;
-        const gy = (groundFn ? groundFn(b.mesh.position.x, b.mesh.position.z) : 0) + 0.1;
+        const gy = (groundFn ? groundFn(b.mesh.position.x, b.mesh.position.z) : 0) + (b.kind === 'shell' ? 0.02 : 0.1);
         if (b.mesh.position.y < gy) {
           b.mesh.position.y = gy;
-          b.vel.y = Math.abs(b.vel.y) * 0.35;
-          b.vel.x *= 0.65;
-          b.vel.z *= 0.65;
+          b.vel.y = Math.abs(b.vel.y) * (b.kind === 'shell' ? 0.42 : 0.35);
+          b.vel.x *= 0.62;
+          b.vel.z *= 0.62;
+          b.rotVel.multiplyScalar(0.55);
         }
       } else if (b.kind === 'smoke' || b.kind === 'fireball') {
         b.mesh.rotation.x += b.rotVel.x * dt;
@@ -637,5 +786,9 @@ export class VfxPool {
     this.debrisGeo.dispose();
     this.scorchGeo.dispose();
     this.tracerGeo.dispose();
+    this.shellGeo.dispose();
+    this.smokePuffTex.dispose();
+    this.fireGlowTex.dispose();
+    this.scorchTex.dispose();
   }
 }

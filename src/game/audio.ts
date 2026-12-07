@@ -319,6 +319,35 @@ class SoundEngine {
     nGain.connect(outNode);
     noise.start(now);
     noise.stop(now + tailDur + 0.02);
+
+    // Mechanical bolt/slide transient
+    const mechOsc = this.ctx.createOscillator();
+    const mechGain = this.ctx.createGain();
+    mechOsc.type = 'square';
+    mechOsc.frequency.setValueAtTime(1650, now + 0.012);
+    mechOsc.frequency.exponentialRampToValueAtTime(520, now + 0.038);
+    mechGain.gain.setValueAtTime(0.08 * atten, now + 0.012);
+    mechGain.gain.exponentialRampToValueAtTime(0.001, now + 0.042);
+    mechOsc.connect(mechGain);
+    mechGain.connect(outNode);
+    mechOsc.start(now + 0.012);
+    mechOsc.stop(now + 0.048);
+
+    // Brass shell casing concrete clink for player shots
+    if (distance < 6) {
+      const clinkT = now + (isShotgun ? 0.42 : 0.34);
+      const clink = this.ctx.createOscillator();
+      const clinkGain = this.ctx.createGain();
+      clink.type = 'sine';
+      clink.frequency.setValueAtTime(2800 + Math.random() * 600, clinkT);
+      clink.frequency.exponentialRampToValueAtTime(1750, clinkT + 0.045);
+      clinkGain.gain.setValueAtTime(0.038, clinkT);
+      clinkGain.gain.exponentialRampToValueAtTime(0.001, clinkT + 0.05);
+      clink.connect(clinkGain);
+      clinkGain.connect(outNode);
+      clink.start(clinkT);
+      clink.stop(clinkT + 0.055);
+    }
   }
 
   public playReload(weaponId: WeaponId): void {
@@ -571,12 +600,13 @@ class SoundEngine {
     }
 
     const isJet = kind === 'airplane';
+    const isBoat = kind === 'boat';
     const isHeavy = kind === 'truck' || kind === 'bus';
-    const baseFreq = isJet ? 120 : kind === 'motorcycle' ? 78 : isHeavy ? 38 : 54;
-    const range = isJet ? 220 : kind === 'motorcycle' ? 165 : isHeavy ? 62 : 125;
+    const baseFreq = isJet ? 120 : isBoat ? 64 : kind === 'motorcycle' ? 78 : isHeavy ? 38 : 54;
+    const range = isJet ? 220 : isBoat ? 140 : kind === 'motorcycle' ? 165 : isHeavy ? 62 : 125;
     const freq = baseFreq + Math.abs(speedRatio) * range;
     const vol = (isJet ? 0.09 : 0.08) + Math.abs(speedRatio) * (isJet ? 0.14 : 0.11);
-    this.engineOsc.type = isJet ? 'sine' : 'sawtooth';
+    this.engineOsc.type = isJet ? 'sine' : isBoat ? 'triangle' : 'sawtooth';
     this.engineOsc.frequency.setTargetAtTime(freq, this.ctx.currentTime, 0.05);
     this.engineSubOsc.frequency.setTargetAtTime(freq * (isJet ? 1.5 : 0.5), this.ctx.currentTime, 0.05);
     this.engineGain.gain.setTargetAtTime(vol, this.ctx.currentTime, 0.07);

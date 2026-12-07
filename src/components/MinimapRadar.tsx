@@ -196,6 +196,14 @@ export function MinimapRadar({ hud, buildings, compact = false }: MinimapRadarPr
         ctx.moveTo(ex, ey - 3.2);
         ctx.lineTo(ex, ey + 3.2);
         ctx.stroke();
+      } else if (e.type === 'boat') {
+        ctx.fillStyle = '#06b6d4';
+        ctx.beginPath();
+        ctx.moveTo(ex, ey - 2.8);
+        ctx.lineTo(ex + 2.3, ey + 2.2);
+        ctx.lineTo(ex - 2.3, ey + 2.2);
+        ctx.closePath();
+        ctx.fill();
       } else if (e.type === 'pickup') {
         ctx.fillStyle = '#4ade80';
         ctx.beginPath();

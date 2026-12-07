@@ -10,6 +10,7 @@ import {
   WORLD_PLAY_MIN_Z,
 } from './terrain';
 import { SpatialColliderIndex } from './physics';
+import { createSeatedDriverProxy } from './character';
 import { ProceduralTextureSet } from './textures';
 import { AABB, VehicleData, VehicleKind, VehicleRole } from './types';
 
@@ -62,85 +63,53 @@ function attachEmergencyLightbar(
   return [leftMat, rightMat];
 }
 
+interface VehicleSharedMats {
+  glassMat: THREE.MeshStandardMaterial;
+  carbonMat: THREE.MeshStandardMaterial;
+  metalMat: THREE.MeshStandardMaterial;
+  chromeMat: THREE.MeshStandardMaterial;
+  tireMat: THREE.MeshStandardMaterial;
+  interiorMat: THREE.MeshStandardMaterial;
+  dashMat: THREE.MeshStandardMaterial;
+  caliperMat: THREE.MeshStandardMaterial;
+  stripeCache: Map<number, THREE.MeshStandardMaterial>;
+  shadowMat: THREE.MeshBasicMaterial;
+  shadowGeo: THREE.PlaneGeometry;
+}
+
 function hydrateVehicleFromGltf(
   assets: GltfAssetLibrary,
   modelKey: GltfModelKey,
   paintHex: number,
   role: VehicleRole,
-  contactShadowMap: THREE.Texture,
+  shared: VehicleSharedMats,
   textures: ProceduralTextureSet,
   isSoftwareGl: boolean,
   shadowSize: [number, number],
 ) {
   const group = assets.getClone(modelKey);
 
-  const shadow = new THREE.Mesh(
-    new THREE.PlaneGeometry(shadowSize[0], shadowSize[1]),
-    new THREE.MeshBasicMaterial({
-      map: contactShadowMap,
-      transparent: true,
-      opacity: 0.62,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-    }),
-  );
+  const shadow = new THREE.Mesh(shared.shadowGeo, shared.shadowMat);
+  shadow.scale.set(shadowSize[0], shadowSize[1], 1);
   shadow.rotation.x = -Math.PI / 2;
   shadow.position.y = 0.025;
   group.add(shadow);
 
   const isMilitary = role === 'military';
-  const paintMat = new THREE.MeshPhysicalMaterial({
-    color: paintHex,
-    metalness: isMilitary ? 0.25 : 0.72,
-    roughness: isMilitary ? 0.68 : 0.16,
-    clearcoat: isMilitary ? 0.15 : 1.0,
-    clearcoatRoughness: 0.05,
-  });
-  const glassMat = new THREE.MeshPhysicalMaterial({
-    color: 0x0f172a,
-    roughness: 0.04,
-    metalness: 0.15,
-    clearcoat: 1.0,
-    transparent: true,
-    opacity: 0.36,
-    depthWrite: false,
-  });
-  const carbonMat = new THREE.MeshStandardMaterial({
-    map: textures.carbonMap,
-    color: 0x27272a,
-    roughness: 0.45,
-    metalness: 0.28,
-  });
-  const metalMat = new THREE.MeshStandardMaterial({
-    color: 0x71717a,
-    normalMap: textures.brushedMetalNormal,
-    normalScale: new THREE.Vector2(0.4, 0.4),
-    roughness: 0.28,
-    metalness: 0.88,
-  });
-  const chromeMat = new THREE.MeshStandardMaterial({
-    color: 0xe4e4e7,
-    roughness: 0.14,
-    metalness: 0.94,
-  });
-  const tireMat = new THREE.MeshStandardMaterial({
-    color: 0x151518,
-    roughness: 0.88,
-    metalness: 0.05,
-  });
-  const interiorMat = new THREE.MeshStandardMaterial({
-    normalMap: textures.fabricNormal,
-    color: 0x1e1e26,
-    roughness: 0.68,
-    metalness: 0.06,
-  });
-  const dashMat = new THREE.MeshStandardMaterial({
-    color: 0x38bdf8,
-    emissive: 0x38bdf8,
-    emissiveIntensity: 1.5,
-    roughness: 0.2,
-  });
+  const paintMat = isSoftwareGl
+    ? new THREE.MeshStandardMaterial({
+        color: paintHex,
+        metalness: isMilitary ? 0.25 : 0.7,
+        roughness: isMilitary ? 0.68 : 0.18,
+      })
+    : new THREE.MeshPhysicalMaterial({
+        color: paintHex,
+        metalness: isMilitary ? 0.25 : 0.76,
+        roughness: isMilitary ? 0.66 : 0.14,
+        clearcoat: isMilitary ? 0.15 : 1.0,
+        clearcoatRoughness: 0.05,
+        envMapIntensity: isMilitary ? 0.8 : 1.4,
+      });
   const hlMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     emissive: 0xe0f2fe,
@@ -153,29 +122,29 @@ function hydrateVehicleFromGltf(
     emissiveIntensity: 1.5,
     roughness: 0.15,
   });
-  const caliperMat = new THREE.MeshPhysicalMaterial({
-    color: 0xdc2626,
-    roughness: 0.28,
-    metalness: 0.4,
-    clearcoat: 0.8,
-  });
-  const stripeMat = new THREE.MeshPhysicalMaterial({
-    color:
-      role === 'police'
-        ? 0xf8fafc
-        : role === 'ambulance'
-          ? 0xdc2626
-          : role === 'firetruck'
-            ? 0xfacc15
-            : isMilitary
-              ? 0x2f3629
-              : modelKey === 'heli_twin'
-                ? 0xf59e0b
-                : 0x0284c7,
-    roughness: 0.22,
-    metalness: 0.52,
-    clearcoat: 0.85,
-  });
+
+  const stripeHex =
+    role === 'police'
+      ? 0xf8fafc
+      : role === 'ambulance'
+        ? 0xdc2626
+        : role === 'firetruck'
+          ? 0xfacc15
+          : isMilitary
+            ? 0x2f3629
+            : modelKey === 'heli_twin'
+              ? 0xf59e0b
+              : 0x0284c7;
+  let stripeMat = shared.stripeCache.get(stripeHex);
+  if (!stripeMat) {
+    stripeMat = new THREE.MeshStandardMaterial({
+      color: stripeHex,
+      roughness: 0.24,
+      metalness: 0.55,
+    });
+    shared.stripeCache.set(stripeHex, stripeMat);
+  }
+
   const trailerMat = new THREE.MeshStandardMaterial({
     color: role === 'firetruck' ? 0xb91c1c : isMilitary ? 0x3f4a3c : 0xf1f5f9,
     normalMap: textures.brushedMetalNormal,
@@ -189,12 +158,14 @@ function hydrateVehicleFromGltf(
   const propellers: THREE.Object3D[] = [];
   let bodyTiltGroup: THREE.Object3D | undefined;
   let steeringWheel: THREE.Object3D | undefined;
+  let driverDoorPivot: THREE.Object3D | undefined;
   let mainRotor: THREE.Object3D | undefined;
   let tailRotor: THREE.Object3D | undefined;
 
   group.traverse((obj) => {
     if (obj.name === 'bodyTiltGroup') bodyTiltGroup = obj;
     else if (obj.name === 'steeringWheel') steeringWheel = obj;
+    else if (obj.name === 'driverDoorPivot') driverDoorPivot = obj;
     else if (obj.name === 'mainRotor') mainRotor = obj;
     else if (obj.name === 'tailRotor') tailRotor = obj;
     else if (obj.name.startsWith('frontPivot_')) frontPivots.push(obj);
@@ -203,25 +174,28 @@ function hydrateVehicleFromGltf(
 
     const mesh = obj as THREE.Mesh;
     if (mesh.isMesh) {
-      const mName = (mesh.material as THREE.Material | undefined)?.name || '';
+      const mName = (mesh.material as THREE.Material | undefined)?.name || mesh.name || '';
       if (mName.includes('role_paint')) mesh.material = paintMat;
-      else if (mName.includes('role_glass')) mesh.material = glassMat;
-      else if (mName.includes('role_carbon')) mesh.material = carbonMat;
-      else if (mName.includes('role_metal')) mesh.material = metalMat;
-      else if (mName.includes('role_chrome')) mesh.material = chromeMat;
-      else if (mName.includes('role_tire')) mesh.material = tireMat;
-      else if (mName.includes('role_interior')) mesh.material = interiorMat;
-      else if (mName.includes('role_dash')) mesh.material = dashMat;
+      else if (mName.includes('role_glass')) mesh.material = shared.glassMat;
+      else if (mName.includes('role_carbon')) mesh.material = shared.carbonMat;
+      else if (mName.includes('role_metal')) mesh.material = shared.metalMat;
+      else if (mName.includes('role_chrome')) mesh.material = shared.chromeMat;
+      else if (mName.includes('role_tire')) mesh.material = shared.tireMat;
+      else if (mName.includes('role_interior')) mesh.material = shared.interiorMat;
+      else if (mName.includes('role_dash')) mesh.material = shared.dashMat;
       else if (mName.includes('role_headlight')) mesh.material = hlMat;
       else if (mName.includes('role_taillight')) mesh.material = tlMat;
-      else if (mName.includes('role_caliper')) mesh.material = caliperMat;
+      else if (mName.includes('role_caliper')) mesh.material = shared.caliperMat;
       else if (mName.includes('role_stripe')) mesh.material = stripeMat;
       else if (mName.includes('role_trailer')) mesh.material = trailerMat;
 
-      if (!mName.includes('role_glass')) {
-        mesh.castShadow = !isSoftwareGl;
-        mesh.receiveShadow = !isSoftwareGl;
-      }
+      // Cast shadows only for outer shells and tires — saves ~70% of vehicle shadow pass draw calls
+      const isShadowHull =
+        mName.includes('role_paint') ||
+        mName.includes('role_trailer') ||
+        mName.includes('role_tire');
+      mesh.castShadow = !isSoftwareGl && isShadowHull;
+      mesh.receiveShadow = !isSoftwareGl && !mName.includes('role_glass');
     }
   });
 
@@ -234,10 +208,26 @@ function hydrateVehicleFromGltf(
     barZ,
   );
 
+  const seatByModel: Record<GltfModelKey, [number, number, number]> = {
+    car_coupe: [-0.36, 0.2, -0.22],
+    car_sedan: [-0.36, 0.24, -0.18],
+    car_suv: [-0.4, 0.36, -0.15],
+    truck_semi: [-0.45, 1.24, 1.55],
+    bus_metro: [-0.55, 0.62, 3.4],
+    moto_superbike: [0, 0.42, -0.24],
+    heli_twin: [-0.34, 0.54, 0.72],
+    plane_jet: [-0.28, 1.15, 2.55],
+    boat_speedboat: [-0.38, 0.28, -0.45],
+  };
+  const [sx, sy, sz] = seatByModel[modelKey];
+  const driverSeat = new THREE.Vector3(sx, sy, sz);
+
   return {
     group,
     bodyTiltGroup,
     steeringWheel,
+    driverDoorPivot,
+    driverSeat,
     wheels,
     frontPivots,
     mainRotor,
@@ -259,6 +249,79 @@ export function spawnVehicles(
 ): VehicleData[] {
   const vehicles: VehicleData[] = [];
   let nextId = 1;
+
+  const sharedMats: VehicleSharedMats = {
+    glassMat: isSoftwareGl
+      ? new THREE.MeshStandardMaterial({
+          color: 0x0f172a,
+          roughness: 0.05,
+          metalness: 0.25,
+          transparent: true,
+          opacity: 0.3,
+          depthWrite: false,
+        })
+      : new THREE.MeshPhysicalMaterial({
+          color: 0x0c1524,
+          roughness: 0.04,
+          metalness: 0.16,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.03,
+          envMapIntensity: 1.55,
+          transparent: true,
+          opacity: 0.28,
+          depthWrite: false,
+        }),
+    carbonMat: new THREE.MeshStandardMaterial({
+      map: textures.carbonMap,
+      color: 0x27272a,
+      roughness: 0.45,
+      metalness: 0.28,
+    }),
+    metalMat: new THREE.MeshStandardMaterial({
+      color: 0x71717a,
+      normalMap: textures.brushedMetalNormal,
+      normalScale: new THREE.Vector2(0.4, 0.4),
+      roughness: 0.28,
+      metalness: 0.88,
+    }),
+    chromeMat: new THREE.MeshStandardMaterial({
+      color: 0xe4e4e7,
+      roughness: 0.14,
+      metalness: 0.94,
+    }),
+    tireMat: new THREE.MeshStandardMaterial({
+      color: 0x151518,
+      roughness: 0.88,
+      metalness: 0.05,
+    }),
+    interiorMat: new THREE.MeshStandardMaterial({
+      normalMap: textures.fabricNormal,
+      color: 0x1e1e26,
+      roughness: 0.68,
+      metalness: 0.06,
+    }),
+    dashMat: new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      emissive: 0x38bdf8,
+      emissiveIntensity: 1.5,
+      roughness: 0.2,
+    }),
+    caliperMat: new THREE.MeshStandardMaterial({
+      color: 0xdc2626,
+      roughness: 0.28,
+      metalness: 0.45,
+    }),
+    stripeCache: new Map<number, THREE.MeshStandardMaterial>(),
+    shadowMat: new THREE.MeshBasicMaterial({
+      map: textures.contactShadowMap,
+      transparent: true,
+      opacity: 0.62,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    }),
+    shadowGeo: new THREE.PlaneGeometry(1, 1),
+  };
 
   const specs: Array<{
     kind: VehicleKind;
@@ -335,23 +398,50 @@ export function spawnVehicles(
 
     // Flyable Private Jet on Vice Airport Runway
     { kind: 'airplane', role: 'civilian', modelKey: 'plane_jet', name: 'Nimbus Business Jet', x: -142, z: 168, heading: Math.PI, color: 0xf8fafc, isTraffic: false, axis: 'z', dir: -1, halfW: 3.4, halfL: 4.8, height: 3.6, maxHealth: 480, shadow: [9.5, 11.0] },
+
+    // Drivable Luxury Speedboats along East Coast Marina & Canal
+    { kind: 'boat', role: 'civilian', modelKey: 'boat_speedboat', name: 'Squalo Offshore GT', x: 136, z: -24, heading: 0, color: 0xf8fafc, isTraffic: false, axis: 'z', dir: 1, halfW: 1.15, halfL: 3.1, height: 1.35, maxHealth: 320, shadow: [2.6, 6.4] },
+    { kind: 'boat', role: 'civilian', modelKey: 'boat_speedboat', name: 'Jetmax Coastal', x: 124, z: 54, heading: 0, color: 0xff2a85, isTraffic: false, axis: 'z', dir: 1, halfW: 1.15, halfL: 3.1, height: 1.35, maxHealth: 320, shadow: [2.6, 6.4] },
+    { kind: 'boat', role: 'civilian', modelKey: 'boat_speedboat', name: 'Marquis Canal Runner', x: 102, z: 132, heading: -Math.PI / 2, color: 0x06b6d4, isTraffic: false, axis: 'x', dir: -1, halfW: 1.15, halfL: 3.1, height: 1.35, maxHealth: 320, shadow: [2.6, 6.4] },
+    { kind: 'boat', role: 'civilian', modelKey: 'boat_speedboat', name: 'Reefer South Bay', x: 128, z: 222, heading: Math.PI, color: 0xf59e0b, isTraffic: false, axis: 'z', dir: -1, halfW: 1.15, halfL: 3.1, height: 1.35, maxHealth: 320, shadow: [2.6, 6.4] },
   ];
 
+  const driverShirtPalette = [0xf8fafc, 0x0ea5e9, 0xf43f5e, 0xf59e0b, 0x10b981, 0x64748b];
   for (const s of specs) {
     const built = hydrateVehicleFromGltf(
       assets,
       s.modelKey,
       s.color,
       s.role,
-      textures.contactShadowMap,
+      sharedMats,
       textures,
       isSoftwareGl,
       s.shadow,
     );
-    const y = groundFn(s.x, s.z);
+    const isBoat = s.kind === 'boat';
+    const y = isBoat ? -0.22 : groundFn(s.x, s.z);
     built.group.position.set(s.x, y, s.z);
     built.group.rotation.y = s.heading;
     scene.add(built.group);
+
+    let npcDriverMesh: THREE.Object3D | undefined;
+    if (s.isTraffic || s.role === 'police' || s.role === 'ambulance' || s.role === 'firetruck') {
+      const shirtHex =
+        s.role === 'police'
+          ? 0x1e3a8a
+          : s.role === 'ambulance'
+            ? 0xe0f2fe
+            : s.role === 'firetruck'
+              ? 0xb91c1c
+              : driverShirtPalette[nextId % driverShirtPalette.length];
+      npcDriverMesh = createSeatedDriverProxy(shirtHex, s.role === 'police' || s.role === 'firetruck', true);
+      npcDriverMesh.position.set(
+        built.driverSeat.x,
+        built.driverSeat.y + 0.12,
+        built.driverSeat.z + 0.04,
+      );
+      ((built.bodyTiltGroup as THREE.Group) ?? built.group).add(npcDriverMesh);
+    }
 
     const spd = s.isTraffic ? (s.kind === 'truck' || s.kind === 'bus' ? 8.5 : 11.2) : 0;
     vehicles.push({
@@ -362,6 +452,11 @@ export function spawnVehicles(
       mesh: built.group,
       bodyTiltGroup: built.bodyTiltGroup,
       steeringWheel: built.steeringWheel,
+      driverDoorPivot: built.driverDoorPivot,
+      driverSeat: built.driverSeat,
+      doorOpenTimer: 0,
+      npcDriverMesh,
+      watercraft: isBoat,
       wheels: built.wheels,
       frontPivots: built.frontPivots,
       mainRotor: built.mainRotor,
@@ -448,8 +543,8 @@ export function updateVehicles(
   },
   streamRadius = 560,
 ): void {
-  const cullRadiusSq = (streamRadius * 0.9) ** 2;
-  const parkCullRadiusSq = (streamRadius * 0.85) ** 2;
+  const cullRadiusSq = Math.min(270, streamRadius * 0.72) ** 2;
+  const parkCullRadiusSq = Math.min(240, streamRadius * 0.65) ** 2;
 
   for (let i = 0; i < vehicles.length; i++) {
     const v = vehicles[i];
@@ -489,6 +584,19 @@ export function updateVehicles(
       callbacks?.onVehicleExplode?.(v);
     }
 
+    if (!v.destroyed && v.health < v.maxHealth * 0.55 && !v.mesh.userData.scuffed) {
+      v.mesh.userData.scuffed = true;
+      if (v.paintMaterials) {
+        for (let m = 0; m < v.paintMaterials.length; m++) {
+          const mat = v.paintMaterials[m];
+          mat.roughness = Math.min(0.68, mat.roughness + 0.26);
+          if ('clearcoat' in mat) {
+            (mat as THREE.MeshPhysicalMaterial).clearcoat = 0.35;
+          }
+        }
+      }
+    }
+
     if (isVisible && !v.destroyed && v.health < v.maxHealth * 0.45) {
       v.smokeTimer -= dt;
       if (v.smokeTimer <= 0) {
@@ -504,6 +612,22 @@ export function updateVehicles(
           v.health -= 8 * dt;
         }
       }
+    }
+
+    if (v.npcDriverMesh) {
+      v.npcDriverMesh.visible = !v.occupiedByPlayer && !v.destroyed;
+    }
+
+    if (v.driverDoorPivot) {
+      if (v.doorOpenTimer && v.doorOpenTimer > 0) {
+        v.doorOpenTimer = Math.max(0, v.doorOpenTimer - dt);
+      }
+      const targetDoorAngle = v.doorOpenTimer && v.doorOpenTimer > 0 ? 1.04 : 0;
+      v.driverDoorPivot.rotation.y = THREE.MathUtils.lerp(
+        v.driverDoorPivot.rotation.y,
+        targetDoorAngle,
+        1 - Math.exp(-12 * dt),
+      );
     }
 
     // Siren lightbar & headlight emissive animation (only when visible)
@@ -524,6 +648,74 @@ export function updateVehicles(
           v.headlights[h].emissiveIntensity = isNight ? 2.8 : 1.0;
         }
       }
+    }
+
+    // 0. WATERCRAFT / SPEEDBOAT PHYSICS
+    if (v.kind === 'boat') {
+      if (v.destroyed) {
+        v.speed *= Math.exp(-2.8 * dt);
+      } else if (v.occupiedByPlayer) {
+        if (playerInput.throttle > 0.05) v.speed += playerInput.throttle * 19.5 * dt;
+        else if (playerInput.throttle < -0.05) v.speed += playerInput.throttle * 11.5 * dt;
+        else v.speed *= Math.exp(-1.15 * dt);
+        if (playerInput.brake) v.speed *= Math.exp(-3.4 * dt);
+        v.speed = THREE.MathUtils.clamp(v.speed, -7.5, 31.0);
+
+        const targetSteer = -playerInput.steer * 0.65;
+        v.steerAngle = THREE.MathUtils.lerp(v.steerAngle, targetSteer, 1 - Math.exp(-9 * dt));
+        const turnFactor = THREE.MathUtils.clamp(Math.abs(v.speed) / 4.2, 0.25, 1);
+        const dirSign = v.speed >= -0.1 ? 1 : -1;
+        v.heading += v.steerAngle * turnFactor * dirSign * 2.1 * dt;
+      } else {
+        v.speed *= Math.exp(-1.8 * dt);
+        v.steerAngle = THREE.MathUtils.lerp(v.steerAngle, 0, 1 - Math.exp(-5 * dt));
+      }
+
+      v.position.x += Math.sin(v.heading) * v.speed * dt;
+      v.position.z += Math.cos(v.heading) * v.speed * dt;
+
+      // Keep watercraft inside the open ocean east of beach (x >= 114) or inside the coastal canal (z: 121..143)
+      const inCanalCorridor = v.position.z >= 121 && v.position.z <= 143 && v.position.x >= -260;
+      if (!inCanalCorridor && v.position.x < 114) {
+        v.position.x = 114;
+        v.speed *= -0.3;
+      }
+      v.position.x = THREE.MathUtils.clamp(v.position.x, -260, WORLD_PLAY_MAX_X + 180);
+      v.position.z = THREE.MathUtils.clamp(v.position.z, WORLD_PLAY_MIN_Z + 20, WORLD_PLAY_MAX_Z - 20);
+
+      const waveY =
+        -0.24 +
+        Math.sin(v.position.x * 0.13 + elapsed * 1.95) * 0.15 +
+        Math.cos(v.position.z * 0.11 + elapsed * 1.4) * 0.1;
+      v.position.y = THREE.MathUtils.lerp(v.position.y, waveY, 1 - Math.exp(-8 * dt));
+
+      const spdRatio = THREE.MathUtils.clamp(Math.abs(v.speed) / 22, 0, 1);
+      v.pitch = THREE.MathUtils.lerp(
+        v.pitch,
+        -spdRatio * 0.095 + Math.cos(elapsed * 1.9 + v.id) * 0.018,
+        1 - Math.exp(-6 * dt),
+      );
+      v.roll = THREE.MathUtils.lerp(
+        v.roll,
+        v.steerAngle * spdRatio * 0.26 + Math.sin(elapsed * 1.5 + v.id) * 0.025,
+        1 - Math.exp(-6 * dt),
+      );
+
+      if (v.propellers) {
+        for (const prop of v.propellers) {
+          prop.rotation.z += (v.occupiedByPlayer ? 6 + Math.abs(v.speed) * 2.2 : 0) * dt;
+        }
+      }
+      if (v.steeringWheel) {
+        v.steeringWheel.rotation.z = -v.steerAngle * 2.0;
+      }
+      v.mesh.position.copy(v.position);
+      v.mesh.rotation.y = v.heading;
+      if (v.bodyTiltGroup) {
+        v.bodyTiltGroup.rotation.x = v.pitch;
+        v.bodyTiltGroup.rotation.z = v.roll;
+      }
+      continue;
     }
 
     // 1. HELICOPTER FLIGHT PHYSICS

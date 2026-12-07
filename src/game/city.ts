@@ -1,6 +1,8 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { GltfAssetLibrary } from './gltfAssets';
 import {
+  AsphaltUniforms,
   BRIDGE_CENTERS_X,
   CANAL_Z_MAX,
   CANAL_Z_MIN,
@@ -40,6 +42,45 @@ interface SectorBucket {
   cz: number;
 }
 
+interface LightAnchor {
+  x: number;
+  y: number;
+  z: number;
+  color: number;
+  intensity: number;
+  distance: number;
+}
+
+export interface CityDoor {
+  panels: Array<{
+    mesh: THREE.Object3D;
+    closedX: number;
+    closedZ: number;
+    openX: number;
+    openZ: number;
+    closedRotY?: number;
+    openRotY?: number;
+  }>;
+  triggerX: number;
+  triggerY: number;
+  triggerZ: number;
+  openAmount: number;
+}
+
+export interface CityInteractable {
+  id: string;
+  kind: 'elevator' | 'customs' | 'gunshop' | 'wardrobe' | 'hospital' | 'realestate';
+  label: string;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  targetPos?: [number, number, number];
+  propertyName?: string;
+  propertyPrice?: number;
+  propertyIncome?: number;
+}
+
 export interface CityWorld {
   root: THREE.Group;
   colliders: AABB[];
@@ -48,7 +89,10 @@ export interface CityWorld {
   dynamicProps: DynamicProp[];
   pickups: PickupData[];
   buildings: BuildingFootprint[];
+  doors: CityDoor[];
+  interactables: CityInteractable[];
   asphaltMat: THREE.MeshStandardMaterial;
+  asphaltUniforms: AsphaltUniforms;
   oceanUniforms: OceanUniforms;
   windowEmissiveMaterials: THREE.MeshStandardMaterial[];
   neonMaterials: THREE.MeshStandardMaterial[];
@@ -61,6 +105,7 @@ export interface CityWorld {
   getInteriorAt: (x: number, z: number) => string | null;
   getSurfaceAt: (x: number, z: number) => 'asphalt' | 'sand' | 'marble' | 'grass' | 'rock';
   updateStreaming: (camera: THREE.Camera, focusPos: THREE.Vector3, streamRadius?: number) => void;
+  updateDoors: (dt: number, playerPos: THREE.Vector3) => void;
   setOuterShadowsEnabled: (enabled: boolean) => void;
 }
 
@@ -79,7 +124,63 @@ export function createCityWorld(
   const neonMaterials: THREE.MeshStandardMaterial[] = [];
   const streetLampMaterials: THREE.MeshStandardMaterial[] = [];
   const interiorLights: THREE.PointLight[] = [];
+  const lightAnchors: LightAnchor[] = [];
+  const doors: CityDoor[] = [];
+  const interactables: CityInteractable[] = [];
   const outerShadowObjects: THREE.Object3D[] = [];
+
+  // Single pooled dynamic interior PointLight (eliminates 9 global PBR fragment loops -> massive FPS boost!)
+  const pooledInteriorLight = new THREE.PointLight(0xffdfb0, 18, 26, 1.4);
+  pooledInteriorLight.visible = false;
+  root.add(pooledInteriorLight);
+  interiorLights.push(pooledInteriorLight);
+
+  const registerLightAnchor = (
+    x: number,
+    y: number,
+    z: number,
+    color: number,
+    intensity: number,
+    distance: number,
+  ) => {
+    lightAnchors.push({ x, y, z, color, intensity, distance });
+  };
+
+  const doorGlassMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    roughness: 0.08,
+    metalness: 0.35,
+    transparent: true,
+    opacity: 0.42,
+  });
+
+  const addSlidingGlassDoor = (
+    parent: THREE.Group,
+    cx: number,
+    cy: number,
+    cz: number,
+    axis: 'x' | 'z',
+    panelWidth: number,
+    doorHeight: number,
+    slideOffset: number,
+  ) => {
+    const panels: CityDoor['panels'] = [];
+    for (const side of [-1, 1]) {
+      const geo =
+        axis === 'x'
+          ? new THREE.BoxGeometry(panelWidth, doorHeight, 0.12)
+          : new THREE.BoxGeometry(0.12, doorHeight, panelWidth);
+      const mesh = new THREE.Mesh(geo, doorGlassMat);
+      const closedX = axis === 'x' ? cx + side * (panelWidth * 0.5) : cx;
+      const closedZ = axis === 'z' ? cz + side * (panelWidth * 0.5) : cz;
+      const openX = axis === 'x' ? closedX + side * slideOffset : cx;
+      const openZ = axis === 'z' ? closedZ + side * slideOffset : cz;
+      mesh.position.set(closedX, cy, closedZ);
+      parent.add(mesh);
+      panels.push({ mesh, closedX, closedZ, openX, openZ });
+    }
+    doors.push({ panels, triggerX: cx, triggerY: cy, triggerZ: cz, openAmount: 0 });
+  };
 
   // Sector Streaming (160m x 160m sectors) + THREE.LOD Registry
   const sectors = new Map<string, SectorBucket>();
@@ -106,7 +207,7 @@ export function createCityWorld(
   };
 
   // 1. Continuous Mountain Terrain, Metro Ground, Road Ribbon & Animated Ocean/Canal
-  const { oceanUniforms, asphaltMat } = buildContinuousTerrainAndOcean(
+  const { oceanUniforms, asphaltMat, asphaltUniforms } = buildContinuousTerrainAndOcean(
     root,
     textures,
     isSoftwareGl,
@@ -140,8 +241,11 @@ export function createCityWorld(
   root.add(beachMesh);
 
   const woodMat = new THREE.MeshStandardMaterial({
-    color: 0x9c7651,
-    roughness: 0.82,
+    map: textures.woodMap,
+    normalMap: textures.woodNormal,
+    normalScale: new THREE.Vector2(0.42, 0.42),
+    color: 0xb9936a,
+    roughness: 0.78,
     metalness: 0.04,
   });
   const boardwalk = new THREE.Mesh(new THREE.BoxGeometry(7, 0.35, 680), woodMat);
@@ -174,14 +278,17 @@ export function createCityWorld(
     tag: 'pier',
   });
 
-  const pilingGeo = new THREE.CylinderGeometry(0.22, 0.25, 2.2, 8);
+  const pilingGeos: THREE.BufferGeometry[] = [];
   for (let px = 95; px <= 135; px += 8) {
     for (const pz of [-19.4, -12.6]) {
-      const p = new THREE.Mesh(pilingGeo, woodMat);
-      p.position.set(px, -0.55, pz);
-      root.add(p);
+      const g = new THREE.CylinderGeometry(0.22, 0.25, 2.2, 8);
+      g.translate(px, -0.55, pz);
+      pilingGeos.push(g);
     }
   }
+  const mergedPilings = mergeGeometries(pilingGeos, false);
+  pilingGeos.forEach((g) => g.dispose());
+  if (mergedPilings) root.add(new THREE.Mesh(mergedPilings, woodMat));
 
   // Beach Lifeguard Towers & Umbrellas
   const buildLifeguardTower = (lx: number, lz: number) => {
@@ -321,10 +428,10 @@ export function createCityWorld(
     color: 0xf4eee4,
     roughness: 0.52,
   });
-  const waterMat = new THREE.MeshPhysicalMaterial({
+  const waterMat = new THREE.MeshStandardMaterial({
     color: 0x38bdf8,
     roughness: 0.08,
-    clearcoat: 1,
+    metalness: 0.35,
     transparent: true,
     opacity: 0.85,
   });
@@ -411,6 +518,8 @@ export function createCityWorld(
     deckMesh.castShadow = !isSoftwareGl;
     bridgeGroup.add(deckMesh);
 
+    const curbGeos: THREE.BufferGeometry[] = [];
+    const railGeos: THREE.BufferGeometry[] = [];
     for (let i = 0; i < segs; i++) {
       const z0 = THREE.MathUtils.lerp(108, 156, i / segs);
       const z1 = THREE.MathUtils.lerp(108, 156, (i + 1) / segs);
@@ -422,15 +531,23 @@ export function createCityWorld(
       const len = Math.hypot(z1 - z0, y1 - y0);
 
       for (const sx of [-halfW + 0.15, halfW - 0.15]) {
-        const curb = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.72, len + 0.05), concreteMat);
-        curb.position.set(bx + sx, midY + 0.15, midZ);
-        curb.rotation.x = -slope;
-        const topRail = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.12, len + 0.05), railMat);
-        topRail.position.set(bx + sx, midY + 0.85, midZ);
-        topRail.rotation.x = -slope;
-        bridgeGroup.add(curb, topRail);
+        const cg = new THREE.BoxGeometry(0.45, 0.72, len + 0.05);
+        cg.rotateX(-slope);
+        cg.translate(bx + sx, midY + 0.15, midZ);
+        curbGeos.push(cg);
+
+        const rg = new THREE.BoxGeometry(0.14, 0.12, len + 0.05);
+        rg.rotateX(-slope);
+        rg.translate(bx + sx, midY + 0.85, midZ);
+        railGeos.push(rg);
       }
     }
+    const mergedCurbs = mergeGeometries(curbGeos, false);
+    curbGeos.forEach((g) => g.dispose());
+    if (mergedCurbs) bridgeGroup.add(new THREE.Mesh(mergedCurbs, concreteMat));
+    const mergedRails = mergeGeometries(railGeos, false);
+    railGeos.forEach((g) => g.dispose());
+    if (mergedRails) bridgeGroup.add(new THREE.Mesh(mergedRails, railMat));
 
     colliders.push(
       { minX: bx - halfW - 0.5, maxX: bx - halfW + 0.35, minY: 0, maxY: 6.5, minZ: 109, maxZ: 155, tag: 'bridge' },
@@ -446,6 +563,7 @@ export function createCityWorld(
       });
       neonMaterials.push(beaconMat);
 
+      const cableGeos: THREE.BufferGeometry[] = [];
       for (const pz of [120, 144]) {
         const pylonH = 26;
         for (const sx of [-halfW - 0.45, halfW + 0.45]) {
@@ -463,8 +581,7 @@ export function createCityWorld(
               new THREE.Vector3(bx + sx, pylonH - 3.0, pz),
               new THREE.Vector3(bx + sx * 0.92, anchorY, anchorZ),
             );
-            const cable = new THREE.Mesh(new THREE.TubeGeometry(curve, 1, 0.045, 5, false), cableMat);
-            bridgeGroup.add(cable);
+            cableGeos.push(new THREE.TubeGeometry(curve, 1, 0.045, 5, false));
           }
         }
         const cross1 = new THREE.Mesh(new THREE.BoxGeometry(halfW * 2 + 1.4, 1.1, 1.1), pylonMat);
@@ -473,6 +590,9 @@ export function createCityWorld(
         cross2.position.set(bx, pylonH - 9.5, pz);
         bridgeGroup.add(cross1, cross2);
       }
+      const mergedCables = mergeGeometries(cableGeos, false);
+      cableGeos.forEach((g) => g.dispose());
+      if (mergedCables) bridgeGroup.add(new THREE.Mesh(mergedCables, cableMat));
 
       buildings.push({ x: bx, z: 132, w: halfW * 2, d: 46, h: 25, category: 'bridge' });
     }
@@ -510,11 +630,10 @@ export function createCityWorld(
     const marbleMat = new THREE.MeshStandardMaterial({ map: textures.marbleMap, roughness: 0.18, metalness: 0.12 });
     const termMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.42, metalness: 0.18 });
     const steelMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.34, metalness: 0.72 });
-    const termGlass = new THREE.MeshPhysicalMaterial({
+    const termGlass = new THREE.MeshStandardMaterial({
       color: 0x38bdf8,
-      roughness: 0.06,
-      metalness: 0.25,
-      clearcoat: 1,
+      roughness: 0.08,
+      metalness: 0.35,
       transparent: true,
       opacity: 0.46,
     });
@@ -585,10 +704,7 @@ export function createCityWorld(
       termGroup.add(jb);
     }
 
-    const tLight = new THREE.PointLight(0xe0f2fe, 20, 34, 1.4);
-    tLight.position.set(cx, 6.8, cz);
-    termGroup.add(tLight);
-    interiorLights.push(tLight);
+    registerLightAnchor(cx, 6.8, cz, 0xe0f2fe, 20, 34);
 
     getSectorGroup(cx, cz).add(termGroup);
   };
@@ -620,7 +736,7 @@ export function createCityWorld(
   atcDeck.position.y = 24.7;
   const atcCab = new THREE.Mesh(
     new THREE.CylinderGeometry(4.8, 3.9, 3.0, 10),
-    new THREE.MeshPhysicalMaterial({ color: 0x0f172a, roughness: 0.08, metalness: 0.4, clearcoat: 1 }),
+    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.1, metalness: 0.55 }),
   );
   atcCab.position.y = 26.8;
   const atcRoof = new THREE.Mesh(
@@ -662,10 +778,7 @@ export function createCityWorld(
   const workbench = new THREE.Mesh(new THREE.BoxGeometry(1.5, 1.0, 6.5), new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.5 }));
   workbench.position.set(hX - 9.0, 0.6, hZ);
   hangarGroup.add(hangarFloor, hangarRoof, hWallL, hWallR, workbench);
-  const hLight = new THREE.PointLight(0xfef3c7, 16, 26, 1.4);
-  hLight.position.set(hX, 6.5, hZ);
-  hangarGroup.add(hLight);
-  interiorLights.push(hLight);
+  registerLightAnchor(hX, 6.5, hZ, 0xfef3c7, 16, 26);
   getSectorGroup(hX, hZ).add(hangarGroup);
   colliders.push(
     { minX: hX - 11, maxX: hX - 10, minY: 0, maxY: 8, minZ: hZ - 11, maxZ: hZ + 11, tag: 'building' },
@@ -837,10 +950,64 @@ export function createCityWorld(
     chandBulb.position.set(cx, 4.1, cz);
     g.add(chandRing, chandBulb);
 
-    const pLight = new THREE.PointLight(0xffdfb0, 18, 24, 1.5);
-    pLight.position.set(cx, 3.8, cz);
-    g.add(pLight);
-    interiorLights.push(pLight);
+    registerLightAnchor(cx, 3.8, cz, 0xffdfb0, 18, 24);
+    addSlidingGlassDoor(g, cx - w * 0.5 + 0.3, 1.9, cz, 'z', 3.6, 3.4, 3.2);
+
+    // Rooftop Penthouse Deck (y = 27.85) accessible by Elevator!
+    const pentY = lobbyH + 22.45;
+    const pentDeck = new THREE.Mesh(new THREE.BoxGeometry(w - 1.4, 0.3, d - 2.2), marbleMat);
+    pentDeck.position.set(cx, pentY, cz);
+    const pentSofa = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.7, 1.3), velvetMat);
+    pentSofa.position.set(cx - 2.5, pentY + 0.5, cz - 5);
+    const pentPool = new THREE.Mesh(new THREE.BoxGeometry(4.5, 0.14, 5.5), waterMat);
+    pentPool.position.set(cx - 1.5, pentY + 0.12, cz + 4.5);
+    const elevCab = new THREE.Mesh(new THREE.BoxGeometry(2.2, 2.8, 2.2), brassMat);
+    elevCab.position.set(cx + 5.2, 1.5, cz);
+    g.add(pentDeck, pentSofa, pentPool, elevCab);
+
+    walkableSurfaces.push({
+      minX: cx - (w - 1.4) * 0.5,
+      maxX: cx + (w - 1.4) * 0.5,
+      minY: lobbyH + 20,
+      maxY: pentY + 0.15,
+      minZ: cz - (d - 2.2) * 0.5,
+      maxZ: cz + (d - 2.2) * 0.5,
+      tag: 'platform',
+    });
+    interactables.push(
+      {
+        id: 'hotel_elev_up',
+        kind: 'elevator',
+        label: 'Take Elevator to Penthouse Terrace',
+        x: cx + 4.5,
+        y: 0.2,
+        z: cz,
+        radius: 2.6,
+        targetPos: [cx + 4.2, pentY + 0.2, cz],
+      },
+      {
+        id: 'hotel_elev_down',
+        kind: 'elevator',
+        label: 'Take Elevator to Hotel Lobby',
+        x: cx + 4.5,
+        y: pentY + 0.2,
+        z: cz,
+        radius: 2.8,
+        targetPos: [cx + 3.2, 0.25, cz],
+      },
+      {
+        id: 'buy_penthouse',
+        kind: 'realestate',
+        label: 'Buy Ocean Crown Penthouse ($25,000 | +$650/min)',
+        x: cx - 2.0,
+        y: pentY + 0.2,
+        z: cz - 6.5,
+        radius: 3.2,
+        propertyName: 'Ocean Crown Penthouse',
+        propertyPrice: 25000,
+        propertyIncome: 650,
+      },
+    );
 
     getSectorGroup(cx, cz).add(g);
     buildings.push({ x: cx, z: cz, w, d, h: 27, category: 'hotel' });
@@ -916,10 +1083,24 @@ export function createCityWorld(
       colliders.push({ minX: sx - 0.6, maxX: sx + 0.6, minY: 0, maxY: 2.0, minZ: cz - 1.6, maxZ: cz + 4.6, tag: 'prop' });
     }
 
-    const sLight = new THREE.PointLight(0xa5f3fc, 14, 18, 1.5);
-    sLight.position.set(cx, 3.6, cz);
-    g.add(sLight);
-    interiorLights.push(sLight);
+    registerLightAnchor(cx, 3.6, cz, 0xa5f3fc, 14, 18);
+    addSlidingGlassDoor(g, cx, 1.75, cz - d * 0.5 + 0.3, 'x', 2.8, 3.2, 2.4);
+
+    const fittingBooth = new THREE.Mesh(
+      new THREE.BoxGeometry(2.4, 2.4, 0.2),
+      new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.3, emissive: 0x0284c7, emissiveIntensity: 0.4 }),
+    );
+    fittingBooth.position.set(cx + 4.0, 1.3, cz + 5.5);
+    g.add(fittingBooth);
+    interactables.push({
+      id: 'vicemart_wardrobe',
+      kind: 'wardrobe',
+      label: 'Change Outfit at Vice Apparel',
+      x: cx + 4.0,
+      y: 0.2,
+      z: cz + 4.2,
+      radius: 2.8,
+    });
 
     getSectorGroup(cx, cz).add(g);
     buildings.push({ x: cx, z: cz, w, d, h: 6, category: 'mall' });
@@ -943,11 +1124,10 @@ export function createCityWorld(
       roughness: 0.48,
     });
     const trimMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.35, metalness: 0.7 });
-    const skylightGlass = new THREE.MeshPhysicalMaterial({
+    const skylightGlass = new THREE.MeshStandardMaterial({
       color: 0xbae6fd,
       roughness: 0.08,
-      metalness: 0.15,
-      clearcoat: 1,
+      metalness: 0.28,
       transparent: true,
       opacity: 0.42,
     });
@@ -1003,47 +1183,82 @@ export function createCityWorld(
       });
     }
 
-    for (const sx of [cx - 15, cx + 15]) {
-      const gallery = new THREE.Mesh(new THREE.BoxGeometry(9.5, 0.4, d - 4), facadeMat);
-      gallery.position.set(sx, 4.8, cz);
-      const rail = new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.0, d - 4), skylightGlass);
-      rail.position.set(sx > cx ? sx - 4.7 : sx + 4.7, 5.5, cz);
-      const shopBack = new THREE.Mesh(new THREE.BoxGeometry(0.6, 4.2, 26), trimMat);
-      shopBack.position.set(sx > cx ? sx + 2.5 : sx - 2.5, 2.2, cz);
-      const neonStrip = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.22, 24), mallNeon);
-      neonStrip.position.set(sx > cx ? sx - 4.7 : sx + 4.7, 4.8, cz);
-      g.add(gallery, rail, shopBack, neonStrip);
-    }
-
-    // Twin Escalator Ramps & Glass Scenic Elevator
+    // Walkable 2nd Floor Galleries + Rear Connecting Skybridge + Walkable Escalator Steps
+    const rearBridge = new THREE.Mesh(new THREE.BoxGeometry(22, 0.4, 5.2), facadeMat);
+    rearBridge.position.set(cx, 4.8, cz + 15.2);
+    g.add(rearBridge);
+    walkableSurfaces.push(
+      { minX: cx - 19.8, maxX: cx - 10.2, minY: 4.5, maxY: 5.02, minZ: cz - 18, maxZ: cz + 18, tag: 'platform' },
+      { minX: cx + 10.2, maxX: cx + 19.8, minY: 4.5, maxY: 5.02, minZ: cz - 18, maxZ: cz + 18, tag: 'platform' },
+      { minX: cx - 11, maxX: cx + 11, minY: 4.5, maxY: 5.02, minZ: cz + 12.5, maxZ: cz + 18, tag: 'platform' },
+    );
     for (const sx of [cx - 6.5, cx + 6.5]) {
-      const esc = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.5, 9.2), trimMat);
-      esc.position.set(sx, 2.5, cz + 10);
-      esc.rotation.x = 0.52;
-      g.add(esc);
+      for (let st = 0; st < 8; st++) {
+        const frac = (st + 0.5) / 8;
+        const stepZ = cz + 5.8 + frac * 8.4;
+        const stepY = 0.22 + frac * 4.8;
+        walkableSurfaces.push({
+          minX: sx - 1.1,
+          maxX: sx + 1.1,
+          minY: 0,
+          maxY: stepY,
+          minZ: stepZ - 0.8,
+          maxZ: stepZ + 0.8,
+          tag: 'platform',
+        });
+      }
     }
-    const elevShaft = new THREE.Mesh(new THREE.BoxGeometry(3.4, hallH - 0.6, 3.4), skylightGlass);
-    elevShaft.position.set(cx, hallH * 0.5, cz + 14.5);
-    g.add(elevShaft);
 
-    const planter = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 3.4, 0.75, 18), stoneMat);
-    planter.position.set(cx, 0.55, cz);
-    const kioskRing = new THREE.Mesh(new THREE.CylinderGeometry(2.6, 2.6, 0.2, 18), waterMat);
-    kioskRing.position.set(cx, 0.88, cz);
-    g.add(planter, kioskRing);
-    colliders.push({ minX: cx - 3.3, maxX: cx + 3.3, minY: 0, maxY: 1.1, minZ: cz - 3.3, maxZ: cz + 3.3, tag: 'prop' });
+    // Ammu-Horizon Gun & Armor Counter on Galleria East Wing
+    const gunCounter = new THREE.Mesh(
+      new THREE.BoxGeometry(1.1, 1.05, 5.2),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4 }),
+    );
+    gunCounter.position.set(cx + 12.2, 0.7, cz - 4);
+    const gunNeon = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.5, 4.2), mallNeon);
+    gunNeon.position.set(cx + 12.2, 2.8, cz - 4);
+    g.add(gunCounter, gunNeon);
+    interactables.push(
+      {
+        id: 'mall_gunshop',
+        kind: 'gunshop',
+        label: 'Resupply All Ammo & Armor ($600)',
+        x: cx + 10.5,
+        y: 0.2,
+        z: cz - 4,
+        radius: 3.0,
+      },
+      {
+        id: 'mall_elev_up',
+        kind: 'elevator',
+        label: 'Mall Scenic Elevator to Floor 2',
+        x: cx,
+        y: 0.2,
+        z: cz + 12.0,
+        radius: 2.6,
+        targetPos: [cx, 5.1, cz + 14.5],
+      },
+      {
+        id: 'mall_elev_down',
+        kind: 'elevator',
+        label: 'Mall Scenic Elevator to Floor 1',
+        x: cx,
+        y: 5.05,
+        z: cz + 14.5,
+        radius: 2.8,
+        targetPos: [cx, 0.25, cz + 11.2],
+      },
+    );
 
-    const mLight = new THREE.PointLight(0xe0e7ff, 22, 34, 1.4);
-    mLight.position.set(cx, 7.6, cz);
-    g.add(mLight);
-    interiorLights.push(mLight);
+    addSlidingGlassDoor(g, cx, 1.9, cz - d * 0.5 + 0.4, 'x', 5.8, 3.6, 4.8);
+    registerLightAnchor(cx, 7.6, cz, 0xe0e7ff, 22, 34);
 
     getSectorGroup(cx, cz).add(g);
     buildings.push({ x: cx, z: cz, w, d, h: hallH, category: 'mall' });
   };
   buildViceGalleriaMall();
 
-  // D. Vice General Hospital (x: 8..52, z: 68..112)
+  // D. Vice General Hospital (x: 8..52, z: 68..112) — Walk-In ER Lobby + Elevator to Rooftop Helipad
   const buildViceHospital = () => {
     const cx = 30;
     const cz = 90;
@@ -1056,13 +1271,13 @@ export function createCityWorld(
       roughness: 0.45,
       metalness: 0.08,
     });
-    const glassMat = new THREE.MeshPhysicalMaterial({
+    const marbleMat = new THREE.MeshStandardMaterial({ map: textures.marbleMap, roughness: 0.2 });
+    const glassMat = new THREE.MeshStandardMaterial({
       color: 0x38bdf8,
       map: textures.buildingWindowMap,
       normalMap: textures.buildingWindowNormal,
       roughness: 0.14,
-      metalness: 0.45,
-      clearcoat: 1,
+      metalness: 0.55,
     });
     const redCrossMat = new THREE.MeshStandardMaterial({
       color: 0xef4444,
@@ -1071,10 +1286,45 @@ export function createCityWorld(
     });
     neonMaterials.push(redCrossMat);
 
-    const wing = new THREE.Mesh(new THREE.BoxGeometry(36, 7.5, 34), hospMat);
-    wing.position.set(cx, 3.75, cz);
-    wing.castShadow = !isSoftwareGl;
-    wing.receiveShadow = !isSoftwareGl;
+    // Walk-In ER Floor (x: 16..44, z: 73..94) + Solid Rear Core & Upper Ceiling Slab
+    const erFloor = new THREE.Mesh(new THREE.BoxGeometry(28, 0.2, 22), marbleMat);
+    erFloor.position.set(cx, 0.1, 83.5);
+    const erCeiling = new THREE.Mesh(new THREE.BoxGeometry(36, 1.9, 34), hospMat);
+    erCeiling.position.set(cx, 6.55, cz);
+    const rearCore = new THREE.Mesh(new THREE.BoxGeometry(36, 5.6, 13), hospMat);
+    rearCore.position.set(cx, 2.8, 100.5);
+    g.add(erFloor, erCeiling, rearCore);
+    colliders.push(
+      { minX: cx - 18, maxX: cx + 18, minY: 5.5, maxY: 22.5, minZ: cz - 17, maxZ: cz + 17, tag: 'building' },
+      { minX: cx - 18, maxX: cx + 18, minY: 0, maxY: 5.6, minZ: 94, maxZ: cz + 17, tag: 'building' },
+    );
+
+    const hospWalls: Array<[number, number, number, number]> = [
+      [cx - 16, 83.5, 4, 21], // West Wing wall
+      [cx + 16, 83.5, 4, 21], // East Wing wall
+      [19, 73.4, 7, 0.8],     // Front-West ER wall
+      [37.5, 73.4, 13, 0.8],  // Front-East ER wall
+    ];
+    for (const [wx, wz, ww, wd] of hospWalls) {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(ww, 5.6, wd), hospMat);
+      m.position.set(wx, 2.8, wz);
+      m.castShadow = !isSoftwareGl;
+      g.add(m);
+      colliders.push({ minX: wx - ww * 0.5, maxX: wx + ww * 0.5, minY: 0, maxY: 5.6, minZ: wz - wd * 0.5, maxZ: wz + wd * 0.5, tag: 'building' });
+    }
+    addSlidingGlassDoor(g, 26, 1.9, 73.4, 'x', 4.4, 3.6, 3.6);
+
+    // ER Triage Counter & Medical Beds
+    const triage = new THREE.Mesh(new THREE.BoxGeometry(5.5, 1.05, 1.1), hospMat);
+    triage.position.set(34, 0.7, 81);
+    const bedMat = new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.6 });
+    for (const bx of [21, 25]) {
+      const bed = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.65, 2.2), bedMat);
+      bed.position.set(bx, 0.5, 90);
+      g.add(bed);
+    }
+    g.add(triage);
+    registerLightAnchor(cx, 4.5, 83, 0xe0f2fe, 18, 26);
 
     const tower = new THREE.Mesh(new THREE.BoxGeometry(24, 15, 22), glassMat);
     tower.position.set(cx, 15, cz + 2);
@@ -1093,10 +1343,41 @@ export function createCityWorld(
     const crossV = new THREE.Mesh(new THREE.BoxGeometry(1.4, 5.2, 0.4), redCrossMat);
     crossV.position.set(cx, 18.5, cz - 9.2);
 
-    g.add(wing, tower, canopy, crossH, crossV);
+    g.add(tower, canopy, crossH, crossV);
     getSectorGroup(cx, cz).add(g);
 
-    colliders.push({ minX: cx - 18, maxX: cx + 18, minY: 0, maxY: 22.5, minZ: cz - 17, maxZ: cz + 17, tag: 'building' });
+    interactables.push(
+      {
+        id: 'hosp_heal',
+        kind: 'hospital',
+        label: 'Emergency Trauma Care ($150 -> Full Health)',
+        x: 34,
+        y: 0.2,
+        z: 79,
+        radius: 3.0,
+      },
+      {
+        id: 'hosp_elev_up',
+        kind: 'elevator',
+        label: 'Take Hospital Elevator to Rooftop Helipad',
+        x: 20,
+        y: 0.2,
+        z: 84,
+        radius: 2.6,
+        targetPos: [25, 22.7, 92],
+      },
+      {
+        id: 'hosp_elev_down',
+        kind: 'elevator',
+        label: 'Take Hospital Elevator to ER Lobby',
+        x: 24,
+        y: 22.66,
+        z: 92,
+        radius: 2.8,
+        targetPos: [21, 0.25, 83],
+      },
+    );
+
     buildings.push({ x: cx, z: cz, w: 36, d: 34, h: 22.5, category: 'hospital' });
     buildHelipad(cx, 22.5, cz + 2);
   };
@@ -1111,7 +1392,7 @@ export function createCityWorld(
 
     const stuccoMat = new THREE.MeshStandardMaterial({ color: villaStucco[idx % villaStucco.length], roughness: 0.68 });
     const roofMat = new THREE.MeshStandardMaterial({ color: villaRoofs[idx % villaRoofs.length], roughness: 0.62 });
-    const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x0f172a, roughness: 0.08, clearcoat: 1 });
+    const glassMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.1, metalness: 0.5 });
 
     const high = new THREE.Group();
     const mainBody = new THREE.Mesh(new THREE.BoxGeometry(13, 4.4, 11), stuccoMat);
@@ -1154,22 +1435,253 @@ export function createCityWorld(
     buildings.push({ x: cx, z: cz, w: 13, d: 11, h: 9, category: 'residential' });
   };
 
+  const buildEnterableStarfishVilla = (cx: number, cz: number) => {
+    const g = new THREE.Group();
+    const stuccoMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.62 });
+    const marbleMat = new THREE.MeshStandardMaterial({ map: textures.marbleMap, roughness: 0.2 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.55 });
+    const roofMat = new THREE.MeshStandardMaterial({ color: 0xb45309, roughness: 0.62 });
+
+    const floor1 = new THREE.Mesh(new THREE.BoxGeometry(14, 0.22, 12), marbleMat);
+    floor1.position.set(cx, 0.2, cz);
+    const floor2 = new THREE.Mesh(new THREE.BoxGeometry(14, 0.28, 12), stuccoMat);
+    floor2.position.set(cx, 4.15, cz);
+    const roof = new THREE.Mesh(new THREE.ConeGeometry(9.8, 2.2, 4), roofMat);
+    roof.rotation.y = Math.PI / 4;
+    roof.position.set(cx, 9.2, cz);
+    const poolDeck = new THREE.Mesh(new THREE.BoxGeometry(9.5, 0.12, 5.5), sidewalkMat);
+    poolDeck.position.set(cx, 0.2, cz + 9.5);
+    const poolBlue = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.16, 3.5), waterMat);
+    poolBlue.position.set(cx, 0.23, cz + 9.5);
+    g.add(floor1, floor2, roof, poolDeck, poolBlue);
+
+    // Open-door ground & 2nd floor walls (front entry at z = cz - 5.7, rear patio opening z = cz + 5.7)
+    const vWalls: Array<[number, number, number, number, number, number]> = [
+      [cx - 6.7, 4.1, cz, 0.6, 8.0, 12],
+      [cx + 6.7, 4.1, cz, 0.6, 8.0, 12],
+      [cx - 4.2, 4.1, cz - 5.7, 5.4, 8.0, 0.6],
+      [cx + 4.2, 4.1, cz - 5.7, 5.4, 8.0, 0.6],
+      [cx, 6.2, cz + 5.7, 13.4, 3.8, 0.6],
+      [cx - 4.2, 2.1, cz + 5.7, 5.2, 4.0, 0.6],
+      [cx + 4.2, 2.1, cz + 5.7, 5.2, 4.0, 0.6],
+    ];
+    for (const [wx, wy, wz, ww, wh, wd] of vWalls) {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(ww, wh, wd), stuccoMat);
+      m.position.set(wx, wy, wz);
+      m.castShadow = !isSoftwareGl;
+      g.add(m);
+      colliders.push({ minX: wx - ww * 0.5, maxX: wx + ww * 0.5, minY: wy - wh * 0.5, maxY: wy + wh * 0.5, minZ: wz - wd * 0.5, maxZ: wz + wd * 0.5, tag: 'building' });
+    }
+
+    // Hinged Entry Door
+    const villaDoorPivot = new THREE.Group();
+    villaDoorPivot.position.set(cx - 1.4, 1.5, cz - 5.7);
+    const vDoorLeaf = new THREE.Mesh(new THREE.BoxGeometry(2.6, 2.8, 0.14), trimMat);
+    vDoorLeaf.position.set(1.3, 0, 0);
+    villaDoorPivot.add(vDoorLeaf);
+    g.add(villaDoorPivot);
+    doors.push({
+      panels: [{ mesh: villaDoorPivot, closedX: cx - 1.4, closedZ: cz - 5.7, openX: cx - 1.4, openZ: cz - 5.7, closedRotY: 0, openRotY: -1.35 }],
+      triggerX: cx,
+      triggerY: 1.5,
+      triggerZ: cz - 5.7,
+      openAmount: 0,
+    });
+
+    // Interior Staircase up to 2nd Floor Master Suite (x = cx - 4.5, z = cz - 3 .. cz + 3.5)
+    for (let s = 0; s < 8; s++) {
+      const frac = (s + 1) / 8;
+      const sy = 0.25 + frac * 4.0;
+      const sz = cz - 3.2 + frac * 6.2;
+      const tread = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.45, 0.85), trimMat);
+      tread.position.set(cx - 4.5, sy - 0.2, sz);
+      g.add(tread);
+      walkableSurfaces.push({ minX: cx - 5.6, maxX: cx - 3.4, minY: 0, maxY: sy + 0.05, minZ: sz - 0.5, maxZ: sz + 0.5, tag: 'platform' });
+    }
+    walkableSurfaces.push({ minX: cx - 6.4, maxX: cx + 6.4, minY: 3.9, maxY: 4.35, minZ: cz - 5.4, maxZ: cz + 5.4, tag: 'platform' });
+
+    const sofa = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.72, 1.2), roofMat);
+    sofa.position.set(cx + 2.5, 0.65, cz);
+    const bed = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.65, 3.0), new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.7 }));
+    bed.position.set(cx + 2.8, 4.65, cz + 1.5);
+    const closet = new THREE.Mesh(new THREE.BoxGeometry(2.0, 2.2, 0.8), trimMat);
+    closet.position.set(cx + 2.8, 5.3, cz - 3.8);
+    g.add(sofa, bed, closet);
+
+    registerLightAnchor(cx, 3.6, cz, 0xfef3c7, 16, 22);
+    interactables.push(
+      {
+        id: 'villa_wardrobe',
+        kind: 'wardrobe',
+        label: 'Villa Walk-In Closet (Switch Outfit)',
+        x: cx + 2.8,
+        y: 4.35,
+        z: cz - 2.6,
+        radius: 2.8,
+      },
+      {
+        id: 'buy_villa',
+        kind: 'realestate',
+        label: 'Buy Starfish Estates Villa ($18,000 | +$450/min)',
+        x: cx,
+        y: 0.25,
+        z: cz - 7.8,
+        radius: 3.0,
+        propertyName: 'Starfish Estates Villa',
+        propertyPrice: 18000,
+        propertyIncome: 450,
+      },
+    );
+
+    getSectorGroup(cx, cz).add(g);
+    buildings.push({ x: cx, z: cz, w: 14, d: 12, h: 9.5, category: 'residential' });
+  };
+
   const villaCoords: Array<[number, number]> = [
     [-95, 160], [-76, 160], [-42, 160], [-18, 160], [18, 160], [42, 160], [75, 160],
     [-95, 206], [-76, 206], [-42, 206], [-18, 206], [18, 206], [42, 206], [75, 206],
     [-86, 224], [-30, 224], [30, 224], [75, 224],
   ];
-  villaCoords.forEach(([vx, vz], idx) => buildResidentialVilla(vx, vz, idx));
+  villaCoords.forEach(([vx, vz], idx) => {
+    if (idx === 2) buildEnterableStarfishVilla(vx, vz);
+    else buildResidentialVilla(vx, vz, idx);
+  });
+
+  // 8B. VCPD Downtown Precinct (-38, -88), Vice Auto Customs (-40, 41), & 2-Story Parking Deck (28, 36)
+  const buildAdditionalInteriors = () => {
+    // 1. VCPD Downtown Precinct (cx = -38, cz = -88)
+    {
+      const cx = -38;
+      const cz = -88;
+      const g = new THREE.Group();
+      const pdMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.55 });
+      const pdBlue = new THREE.MeshStandardMaterial({ color: 0x1d4ed8, emissive: 0x1e40af, emissiveIntensity: 1.4 });
+      neonMaterials.push(pdBlue);
+      const floor = new THREE.Mesh(new THREE.BoxGeometry(22, 0.22, 22), stoneMat);
+      floor.position.set(cx, 0.11, cz);
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(22.6, 3.8, 22.6), pdMat);
+      roof.position.set(cx, 7.1, cz);
+      const sign = new THREE.Mesh(new THREE.BoxGeometry(10, 0.9, 0.35), pdBlue);
+      sign.position.set(cx, 5.6, cz + 11.4);
+      g.add(floor, roof, sign);
+
+      const pdWalls: Array<[number, number, number, number]> = [
+        [cx, cz - 10.6, 22, 0.8],
+        [cx - 10.6, cz, 0.8, 22],
+        [cx + 10.6, cz, 0.8, 22],
+        [cx - 7.5, cz + 10.6, 7, 0.8],
+        [cx + 7.5, cz + 10.6, 7, 0.8],
+      ];
+      for (const [wx, wz, ww, wd] of pdWalls) {
+        const m = new THREE.Mesh(new THREE.BoxGeometry(ww, 5.2, wd), pdMat);
+        m.position.set(wx, 2.6, wz);
+        g.add(m);
+        colliders.push({ minX: wx - ww * 0.5, maxX: wx + ww * 0.5, minY: 0, maxY: 9.0, minZ: wz - wd * 0.5, maxZ: wz + wd * 0.5, tag: 'building' });
+      }
+      addSlidingGlassDoor(g, cx, 1.9, cz + 10.6, 'x', 4.0, 3.6, 3.2);
+      const desk = new THREE.Mesh(new THREE.BoxGeometry(7.2, 1.1, 1.2), pdBlue);
+      desk.position.set(cx, 0.72, cz - 3.5);
+      g.add(desk);
+      registerLightAnchor(cx, 4.2, cz, 0xdbeafe, 18, 24);
+      interactables.push({
+        id: 'vcpd_armory',
+        kind: 'gunshop',
+        label: 'VCPD Armory Rack (Body Armor & Ammo $500)',
+        x: cx,
+        y: 0.2,
+        z: cz - 1.5,
+        radius: 3.0,
+      });
+      getSectorGroup(cx, cz).add(g);
+      buildings.push({ x: cx, z: cz, w: 22, d: 22, h: 9, category: 'skyscraper' });
+    }
+
+    // 2. Vice Auto Customs Drive-In Garage (cx = -40, cz = 41)
+    {
+      const cx = -40;
+      const cz = 41;
+      const g = new THREE.Group();
+      const bayMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.65 });
+      const custNeon = new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xf59e0b, emissiveIntensity: 1.8 });
+      neonMaterials.push(custNeon);
+      const floor = new THREE.Mesh(new THREE.BoxGeometry(20, 0.2, 18), concreteMat);
+      floor.position.set(cx, 0.1, cz);
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(20.6, 0.8, 18.6), bayMat);
+      roof.position.set(cx, 5.4, cz);
+      const sign = new THREE.Mesh(new THREE.BoxGeometry(11, 0.85, 0.35), custNeon);
+      sign.position.set(cx, 5.0, cz + 9.4);
+      g.add(floor, roof, sign);
+      for (const [wx, wz, ww, wd] of [
+        [cx, cz - 8.6, 20, 0.8],
+        [cx - 9.6, cz, 0.8, 18],
+        [cx + 9.6, cz, 0.8, 18],
+      ]) {
+        const m = new THREE.Mesh(new THREE.BoxGeometry(ww, 5.2, wd), bayMat);
+        m.position.set(wx, 2.6, wz);
+        g.add(m);
+        colliders.push({ minX: wx - ww * 0.5, maxX: wx + ww * 0.5, minY: 0, maxY: 5.8, minZ: wz - wd * 0.5, maxZ: wz + wd * 0.5, tag: 'building' });
+      }
+      registerLightAnchor(cx, 4.4, cz, 0xfef3c7, 20, 24);
+      interactables.push({
+        id: 'auto_customs',
+        kind: 'customs',
+        label: 'Vice Auto Customs (Repair & Respray Vehicle $300)',
+        x: cx,
+        y: 0.2,
+        z: cz,
+        radius: 6.5,
+      });
+      getSectorGroup(cx, cz).add(g);
+      buildings.push({ x: cx, z: cz, w: 20, d: 18, h: 5.8, category: 'industrial' });
+    }
+
+    // 3. Downtown Drive-Up 2-Level Parking Deck (cx = 28, cz = 36)
+    {
+      const cx = 28;
+      const cz = 36;
+      const g = new THREE.Group();
+      const deckFloor = new THREE.Mesh(new THREE.BoxGeometry(26, 0.35, 22), concreteMat);
+      deckFloor.position.set(cx, 4.2, cz);
+      const rampGeo = new THREE.BoxGeometry(6.5, 0.35, 16.5);
+      const ramp = new THREE.Mesh(rampGeo, concreteMat);
+      ramp.position.set(cx - 10, 2.1, cz);
+      ramp.rotation.x = 0.26;
+      g.add(deckFloor, ramp);
+      for (const px of [cx - 12, cx, cx + 12]) {
+        for (const pz of [cz - 10, cz + 10]) {
+          const col = new THREE.Mesh(new THREE.BoxGeometry(0.8, 4.2, 0.8), concreteMat);
+          col.position.set(px, 2.1, pz);
+          g.add(col);
+        }
+      }
+      walkableSurfaces.push({ minX: cx - 7, maxX: cx + 13, minY: 3.9, maxY: 4.38, minZ: cz - 11, maxZ: cz + 11, tag: 'platform' });
+      for (let st = 0; st < 8; st++) {
+        const frac = (st + 0.5) / 8;
+        const sz = cz - 7.5 + frac * 15;
+        const sy = 0.16 + frac * 4.22;
+        walkableSurfaces.push({ minX: cx - 13.5, maxX: cx - 6.5, minY: 0, maxY: sy, minZ: sz - 1.1, maxZ: sz + 1.1, tag: 'platform' });
+      }
+      getSectorGroup(cx, cz).add(g);
+      buildings.push({ x: cx, z: cz, w: 26, d: 22, h: 4.4, category: 'industrial' });
+    }
+  };
+  buildAdditionalInteriors();
 
   // 9. Multi-Tier LOD Skyscrapers & Art Deco Hotels (Stone Podiums, Balconies, Storefronts, HVAC)
   const neonPalette = [0xff2a85, 0x06b6d4, 0xf59e0b, 0xa855f7, 0x10b981];
   const stuccoPalette = [0xf4e8dc, 0xf7d6cb, 0xd9eef2, 0xe7e1d8, 0xf2dfc4, 0xc7d2df];
-  const storefrontGlassMat = new THREE.MeshPhysicalMaterial({
-    color: 0x1e3a5f,
-    roughness: 0.08,
-    metalness: 0.45,
-    clearcoat: 1,
+  const storefrontGlassMat = new THREE.MeshStandardMaterial({
+    color: 0x162c47,
+    roughness: 0.06,
+    metalness: 0.62,
+    envMapIntensity: 1.5,
   });
+  const sharedSpireMat = new THREE.MeshStandardMaterial({ color: 0xe4e4e7, roughness: 0.2, metalness: 0.92 });
+  const sharedLowBuildingMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.8 });
+  const podiumMatCache = new Map<number, THREE.MeshStandardMaterial>();
+  const towerMatCache = new Map<string, THREE.MeshStandardMaterial>();
+  const crownMatCache = new Map<number, THREE.MeshStandardMaterial>();
+  const neonMatCache = new Map<number, THREE.MeshStandardMaterial>();
 
   const createLodSkyscraper = (
     cx: number,
@@ -1188,119 +1700,158 @@ export function createCityWorld(
     const isGlassTower = h > 25;
 
     const podiumH = Math.min(4.8, h * 0.24);
-    const podiumMat = new THREE.MeshStandardMaterial({
-      map: textures.buildingStoneMap,
-      normalMap: textures.buildingStoneNormal,
-      normalScale: new THREE.Vector2(0.5, 0.5),
-      color: category === 'hotel' ? baseColor : 0x52525b,
-      roughness: 0.62,
-      metalness: 0.16,
-    });
+    const podiumColor = category === 'hotel' ? baseColor : 0x52525b;
+    let podiumMat = podiumMatCache.get(podiumColor);
+    if (!podiumMat) {
+      podiumMat = new THREE.MeshStandardMaterial({
+        map: textures.buildingStoneMap,
+        normalMap: textures.buildingStoneNormal,
+        normalScale: new THREE.Vector2(0.5, 0.5),
+        color: podiumColor,
+        roughness: 0.62,
+        metalness: 0.16,
+      });
+      podiumMatCache.set(podiumColor, podiumMat);
+    }
 
     const towerW = w * 0.9;
     const towerD = d * 0.9;
     const towerH = h - podiumH;
-    const winColorTex = textures.buildingWindowMap.clone();
-    winColorTex.needsUpdate = true;
-    winColorTex.repeat.set(Math.max(1, Math.round(towerW / 8)), Math.max(1, Math.round(towerH / 10)));
+    const repX = Math.max(1, Math.round(towerW / 8));
+    const repY = Math.max(1, Math.round(towerH / 10));
+    const towerKey = `${isGlassTower ? 1 : 0}_${baseColor}_${repX}_${repY}`;
+    let towerMat = towerMatCache.get(towerKey);
+    if (!towerMat) {
+      const winColorTex = textures.buildingWindowMap.clone();
+      winColorTex.needsUpdate = true;
+      winColorTex.repeat.set(repX, repY);
 
-    const winEmTex = textures.buildingWindowEmissive.clone();
-    winEmTex.needsUpdate = true;
-    winEmTex.repeat.copy(winColorTex.repeat);
+      const winEmTex = textures.buildingWindowEmissive.clone();
+      winEmTex.needsUpdate = true;
+      winEmTex.repeat.copy(winColorTex.repeat);
 
-    const towerMat = new THREE.MeshStandardMaterial({
-      color: isGlassTower ? 0x6b84a6 : baseColor,
-      map: winColorTex,
-      normalMap: textures.buildingWindowNormal,
-      emissive: 0xffffff,
-      emissiveMap: winEmTex,
-      emissiveIntensity: 0.45,
-      roughness: isGlassTower ? 0.14 : 0.56,
-      metalness: isGlassTower ? 0.68 : 0.16,
-    });
-    windowEmissiveMaterials.push(towerMat);
+      const winRoughTex = textures.buildingWindowRoughness.clone();
+      winRoughTex.needsUpdate = true;
+      winRoughTex.repeat.copy(winColorTex.repeat);
 
-    const crownMat = new THREE.MeshStandardMaterial({ color: baseColor, roughness: 0.48, metalness: 0.22 });
-    const neonMat = new THREE.MeshStandardMaterial({
-      color: neonHex,
-      emissive: neonHex,
-      emissiveIntensity: 1.5,
-      roughness: 0.25,
-    });
-    neonMaterials.push(neonMat);
+      towerMat = new THREE.MeshStandardMaterial({
+        color: isGlassTower ? 0x6b84a6 : baseColor,
+        map: winColorTex,
+        normalMap: textures.buildingWindowNormal,
+        normalScale: new THREE.Vector2(0.45, 0.45),
+        roughnessMap: winRoughTex,
+        emissive: 0xffffff,
+        emissiveMap: winEmTex,
+        emissiveIntensity: 0.45,
+        roughness: isGlassTower ? 0.78 : 0.92,
+        metalness: isGlassTower ? 0.72 : 0.22,
+        envMapIntensity: isGlassTower ? 1.5 : 1.05,
+      });
+      windowEmissiveMaterials.push(towerMat);
+      towerMatCache.set(towerKey, towerMat);
+    }
 
-    // LOD 0: HIGH DETAIL
+    let crownMat = crownMatCache.get(baseColor);
+    if (!crownMat) {
+      crownMat = new THREE.MeshStandardMaterial({ color: baseColor, roughness: 0.48, metalness: 0.22 });
+      crownMatCache.set(baseColor, crownMat);
+    }
+    let neonMat = neonMatCache.get(neonHex);
+    if (!neonMat) {
+      neonMat = new THREE.MeshStandardMaterial({
+        color: neonHex,
+        emissive: neonHex,
+        emissiveIntensity: 1.5,
+        roughness: 0.25,
+      });
+      neonMaterials.push(neonMat);
+      neonMatCache.set(neonHex, neonMat);
+    }
+
+    // LOD 0: HIGH DETAIL (merged static sub-batches by material -> 5 draw calls per hero tower)
     const high = new THREE.Group();
-    const podium = new THREE.Mesh(new THREE.BoxGeometry(w, podiumH, d), podiumMat);
-    podium.position.y = podiumH * 0.5;
-    podium.castShadow = !isSoftwareGl;
-    podium.receiveShadow = !isSoftwareGl;
-    high.add(podium);
+    const pentH = 2.8 + (styleIdx % 3) * 0.8;
+    const podiumGeos: THREE.BufferGeometry[] = [];
+    const podiumGeo = new THREE.BoxGeometry(w, podiumH, d);
+    podiumGeo.translate(0, podiumH * 0.5, 0);
+    podiumGeos.push(podiumGeo);
+    const pentGeo = new THREE.BoxGeometry(towerW * 0.44, pentH, towerD * 0.44);
+    pentGeo.translate(0, h + 1.2 + pentH * 0.5, 0);
+    podiumGeos.push(pentGeo);
+    const mergedPodium = mergeGeometries(podiumGeos, false);
+    podiumGeos.forEach((g) => g.dispose());
+    if (mergedPodium) {
+      const podiumMesh = new THREE.Mesh(mergedPodium, podiumMat);
+      podiumMesh.castShadow = !isSoftwareGl;
+      podiumMesh.receiveShadow = !isSoftwareGl;
+      high.add(podiumMesh);
+    }
 
-    // Street-level Wraparound Glass Storefront Windows & Entrance Canopy
+    // Street-level Wraparound Glass Storefront Windows
     const shopGlass = new THREE.Mesh(new THREE.BoxGeometry(w + 0.08, podiumH * 0.64, d - 1.2), storefrontGlassMat);
     shopGlass.position.y = podiumH * 0.44;
-    const awning = new THREE.Mesh(new THREE.BoxGeometry(w + 1.1, 0.28, d * 0.35), crownMat);
-    awning.position.set(0, podiumH * 0.85, 0);
-    high.add(shopGlass, awning);
+    high.add(shopGlass);
 
     const tier1H = towerH * 0.68;
     const tier2H = towerH * 0.32;
-    const tier1 = new THREE.Mesh(new THREE.BoxGeometry(towerW, tier1H, towerD), towerMat);
-    tier1.position.y = podiumH + tier1H * 0.5;
-    tier1.castShadow = !isSoftwareGl;
-    tier1.receiveShadow = !isSoftwareGl;
-    high.add(tier1);
+    const t1Geo = new THREE.BoxGeometry(towerW, tier1H, towerD);
+    t1Geo.translate(0, podiumH + tier1H * 0.5, 0);
+    const t2Geo = new THREE.BoxGeometry(towerW * 0.82, tier2H, towerD * 0.82);
+    t2Geo.translate(0, podiumH + tier1H + tier2H * 0.5, 0);
+    const mergedTower = mergeGeometries([t1Geo, t2Geo], false);
+    t1Geo.dispose();
+    t2Geo.dispose();
+    if (mergedTower) {
+      const towerMesh = new THREE.Mesh(mergedTower, towerMat);
+      towerMesh.castShadow = !isSoftwareGl;
+      towerMesh.receiveShadow = !isSoftwareGl;
+      high.add(towerMesh);
+    }
 
-    const tier2 = new THREE.Mesh(new THREE.BoxGeometry(towerW * 0.82, tier2H, towerD * 0.82), towerMat);
-    tier2.position.y = podiumH + tier1H + tier2H * 0.5;
-    tier2.castShadow = !isSoftwareGl;
-    high.add(tier2);
+    const crownGeos: THREE.BufferGeometry[] = [];
+    const awningGeo = new THREE.BoxGeometry(w + 1.1, 0.28, d * 0.35);
+    awningGeo.translate(0, podiumH * 0.85, 0);
+    crownGeos.push(awningGeo);
 
-    // Protruding Balcony Ledges on Hotels & Residential High-Rises
     if (category === 'hotel' || (!isGlassTower && h > 14)) {
       const floors = Math.min(6, Math.floor(tier1H / 3.4));
       for (let fl = 1; fl <= floors; fl++) {
-        const ledge = new THREE.Mesh(new THREE.BoxGeometry(towerW + 0.9, 0.22, towerD + 0.9), crownMat);
-        ledge.position.y = podiumH + fl * 3.4;
-        high.add(ledge);
+        const ledgeGeo = new THREE.BoxGeometry(towerW + 0.9, 0.22, towerD + 0.9);
+        ledgeGeo.translate(0, podiumH + fl * 3.4, 0);
+        crownGeos.push(ledgeGeo);
       }
     }
-
-    // Architectural Corner Fins on Skyscrapers
     if (isGlassTower) {
       for (const fx of [-towerW * 0.48, towerW * 0.48]) {
         for (const fz of [-towerD * 0.48, towerD * 0.48]) {
-          const fin = new THREE.Mesh(new THREE.BoxGeometry(0.55, tier1H, 0.55), crownMat);
-          fin.position.set(fx, podiumH + tier1H * 0.5, fz);
-          high.add(fin);
+          const finGeo = new THREE.BoxGeometry(0.55, tier1H, 0.55);
+          finGeo.translate(fx, podiumH + tier1H * 0.5, fz);
+          crownGeos.push(finGeo);
         }
       }
     }
+    const crownCapGeo = new THREE.BoxGeometry(towerW * 0.86, 1.2, towerD * 0.86);
+    crownCapGeo.translate(0, h + 0.6, 0);
+    crownGeos.push(crownCapGeo);
+    const hvacGeo = new THREE.BoxGeometry(towerW * 0.2, 1.1, towerD * 0.16);
+    hvacGeo.translate(-towerW * 0.24, h + 1.75, towerD * 0.24);
+    crownGeos.push(hvacGeo);
 
-    const crown = new THREE.Mesh(new THREE.BoxGeometry(towerW * 0.86, 1.2, towerD * 0.86), crownMat);
-    crown.position.y = h + 0.6;
-    const podiumNeon = new THREE.Mesh(new THREE.BoxGeometry(w + 0.24, 0.24, d + 0.24), neonMat);
-    podiumNeon.position.y = podiumH + 0.1;
-    const roofNeon = new THREE.Mesh(new THREE.BoxGeometry(towerW * 0.84, 0.28, towerD * 0.84), neonMat);
-    roofNeon.position.y = h + 1.25;
-    high.add(crown, podiumNeon, roofNeon);
+    const mergedCrown = mergeGeometries(crownGeos, false);
+    crownGeos.forEach((g) => g.dispose());
+    if (mergedCrown) high.add(new THREE.Mesh(mergedCrown, crownMat));
 
-    const pentH = 2.8 + (styleIdx % 3) * 0.8;
-    const pent = new THREE.Mesh(new THREE.BoxGeometry(towerW * 0.44, pentH, towerD * 0.44), podiumMat);
-    pent.position.y = h + 1.2 + pentH * 0.5;
-    high.add(pent);
-
-    // Rooftop HVAC Chiller Unit
-    const hvac = new THREE.Mesh(new THREE.BoxGeometry(towerW * 0.2, 1.1, towerD * 0.16), crownMat);
-    hvac.position.set(-towerW * 0.24, h + 1.75, towerD * 0.24);
-    high.add(hvac);
+    const podNeonGeo = new THREE.BoxGeometry(w + 0.24, 0.24, d + 0.24);
+    podNeonGeo.translate(0, podiumH + 0.1, 0);
+    const roofNeonGeo = new THREE.BoxGeometry(towerW * 0.84, 0.28, towerD * 0.84);
+    roofNeonGeo.translate(0, h + 1.25, 0);
+    const mergedNeon = mergeGeometries([podNeonGeo, roofNeonGeo], false);
+    podNeonGeo.dispose();
+    roofNeonGeo.dispose();
+    if (mergedNeon) high.add(new THREE.Mesh(mergedNeon, neonMat));
 
     if (isGlassTower) {
-      const spire = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.08, 0.24, 9.5, 8),
-        new THREE.MeshStandardMaterial({ color: 0xe4e4e7, roughness: 0.2, metalness: 0.92 }),
-      );
+      const spire = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.24, 9.5, 8), sharedSpireMat);
       spire.position.y = h + 1.2 + pentH + 4.75;
       high.add(spire);
     }
@@ -1314,15 +1865,12 @@ export function createCityWorld(
     med.add(mBody, mNeon);
 
     // LOD 2: LOW SILHOUETTE
-    const low = new THREE.Mesh(
-      new THREE.BoxGeometry(towerW, h, towerD),
-      new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.8 }),
-    );
+    const low = new THREE.Mesh(new THREE.BoxGeometry(towerW, h, towerD), sharedLowBuildingMat);
     low.position.y = h * 0.5;
 
     lod.addLevel(high, 0);
-    lod.addLevel(med, 145);
-    lod.addLevel(low, 310);
+    lod.addLevel(med, 95);
+    lod.addLevel(low, 210);
     lodNodes.push(lod);
     getSectorGroup(cx, cz).add(lod);
 
@@ -1346,22 +1894,18 @@ export function createCityWorld(
     [17, -17, 13, 13, 24, 4, 'skyscraper'],
     [39, -16, 15, 13, 32, 0, 'skyscraper'],
 
-    // Block Col 3 x Row C (Downtown SE: x 7.5..52.5, z 7.5..52.5 — keep [12, 10] clear for cash pickup)
-    [35, 34, 22, 22, 48, 1, 'skyscraper'],
+    // Block Col 3 x Row C (Downtown SE: x 7.5..52.5, z 7.5..52.5 — [28,36] is 2-Level Parking Deck)
     [38, 14, 15, 11, 28, 2, 'skyscraper'],
-    [16, 36, 12, 18, 22, 4, 'skyscraper'],
 
-    // Block Col 2 x Row C (Downtown SW: around Vice Mart [-36, 17] & Stepped Plaza [-21, 38])
+    // Block Col 2 x Row C (Downtown SW: around Vice Mart [-36, 17], Auto Customs [-40, 41], Stepped Plaza [-21, 38])
     [-15, 18, 11, 15, 29, 2, 'skyscraper'],
-    [-42, 41, 15, 15, 21, 0, 'mall'],
 
     // Block Col 1 x Row A (Expressway North-West: x -104.5..-67.5, z -104.5..-67.5)
     [-92, -92, 18, 18, 42, 3, 'skyscraper'],
     [-75, -92, 12, 16, 26, 0, 'skyscraper'],
     [-86, -75, 28, 13, 32, 4, 'skyscraper'],
 
-    // Block Col 2 x Row A (Coral North-Center: x -52.5..-7.5, z -104.5..-67.5)
-    [-38, -88, 20, 22, 39, 2, 'skyscraper'],
+    // Block Col 2 x Row A (Coral North-Center: [-38, -88] is VCPD Downtown Precinct)
     [-16, -88, 13, 22, 29, 1, 'skyscraper'],
 
     // Block Col 3 x Row A (Coral North-East: x 7.5..52.5, z -104.5..-67.5)
@@ -1556,24 +2100,42 @@ export function createCityWorld(
   });
   const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, palmPositions.length);
   trunkInst.castShadow = !isSoftwareGl;
+  outerShadowObjects.push(trunkInst);
 
-  const frondShape = new THREE.Shape();
-  frondShape.moveTo(0, 0);
-  frondShape.quadraticCurveTo(0.48, 1.35, 0.14, 2.95);
-  frondShape.lineTo(0, 3.2);
-  frondShape.lineTo(-0.14, 2.95);
-  frondShape.quadraticCurveTo(-0.48, 1.35, 0, 0);
-  const frondGeo = new THREE.ExtrudeGeometry(frondShape, { depth: 0.03, bevelEnabled: false, curveSegments: 6 });
-  frondGeo.rotateX(Math.PI * 0.42);
+  // Sculpted gracefully arching feather-palm fronds
+  const frondSegs = 8;
+  const frondVerts: number[] = [];
+  const frondUvs: number[] = [];
+  const frondIdx: number[] = [];
+  for (let i = 0; i <= frondSegs; i++) {
+    const t = i / frondSegs;
+    const z = t * 3.35;
+    const archY = Math.sin(t * Math.PI * 0.75) * 0.62 - t * t * 1.18;
+    const halfW = Math.sin(Math.pow(t, 0.65) * Math.PI) * 0.52 + 0.04;
+    const droop = -0.11 * halfW;
+    frondVerts.push(-halfW, archY + droop, z, 0, archY + 0.05, z, halfW, archY + droop, z);
+    frondUvs.push(0, t, 0.5, t, 1, t);
+    if (i < frondSegs) {
+      const r0 = i * 3;
+      const r1 = (i + 1) * 3;
+      frondIdx.push(r0, r1, r0 + 1, r0 + 1, r1, r1 + 1, r0 + 1, r1 + 1, r0 + 2, r0 + 2, r1 + 1, r1 + 2);
+    }
+  }
+  const frondGeo = new THREE.BufferGeometry();
+  frondGeo.setAttribute('position', new THREE.Float32BufferAttribute(frondVerts, 3));
+  frondGeo.setAttribute('uv', new THREE.Float32BufferAttribute(frondUvs, 2));
+  frondGeo.setIndex(frondIdx);
+  frondGeo.computeVertexNormals();
   const frondMat = new THREE.MeshStandardMaterial({
-    color: 0x3b8c47,
-    roughness: 0.68,
+    map: textures.foliageMap,
+    color: 0x4ca656,
+    roughness: 0.62,
     side: THREE.DoubleSide,
   });
 
   const frondsPerTree = 10;
   const frondInst = new THREE.InstancedMesh(frondGeo, frondMat, palmPositions.length * frondsPerTree);
-  frondInst.castShadow = !isSoftwareGl;
+  frondInst.castShadow = false;
 
   const tintColor = new THREE.Color();
   const frondDummy = new THREE.Object3D();
@@ -1644,6 +2206,7 @@ export function createCityWorld(
   const oakCrownInst = new THREE.InstancedMesh(oakCrownGeo, oakCrownMat, oakCoords.length * 2);
   oakTrunkInst.castShadow = !isSoftwareGl;
   oakCrownInst.castShadow = !isSoftwareGl;
+  outerShadowObjects.push(oakTrunkInst, oakCrownInst);
 
   oakCoords.forEach(([ox, oz], idx) => {
     const gy = groundHeightAt(ox, oz);
@@ -1719,8 +2282,16 @@ export function createCityWorld(
   }
   const pineTrunkGeo = new THREE.CylinderGeometry(0.18, 0.32, 3.6, 7);
   pineTrunkGeo.translate(0, 1.8, 0);
-  const pineCrownGeo = new THREE.ConeGeometry(2.2, 5.4, 8);
-  pineCrownGeo.translate(0, 5.6, 0);
+  const pineTier1 = new THREE.ConeGeometry(2.35, 2.8, 9);
+  pineTier1.translate(0, 3.8, 0);
+  const pineTier2 = new THREE.ConeGeometry(1.85, 2.6, 9);
+  pineTier2.translate(0, 5.2, 0);
+  const pineTier3 = new THREE.ConeGeometry(1.25, 2.4, 9);
+  pineTier3.translate(0, 6.6, 0);
+  const pineCrownGeo = mergeGeometries([pineTier1, pineTier2, pineTier3], false) ?? pineTier1;
+  pineTier1.dispose();
+  pineTier2.dispose();
+  pineTier3.dispose();
 
   // Bucket alpine pines into 160m streaming sectors so distant forests cull completely
   const pineBuckets = new Map<string, Array<{ tx: number; tz: number; idx: number }>>();
@@ -1892,10 +2463,7 @@ export function createCityWorld(
       tunGroup.add(fixture);
     }
     for (const plZ of [-205, -246, -288]) {
-      const tLight = new THREE.PointLight(0xfdba74, 24, 46, 1.4);
-      tLight.position.set(0, 5.3, plZ);
-      tunGroup.add(tLight);
-      interiorLights.push(tLight);
+      registerLightAnchor(0, 5.3, plZ, 0xfdba74, 24, 46);
     }
 
     root.add(tunGroup);
@@ -2010,10 +2578,8 @@ export function createCityWorld(
     warTable.position.set(bx, 0.72, bz);
     const holoScreen = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.08, 2.4), holoMat);
     holoScreen.position.set(bx, 1.28, bz);
-    const bunkerLight = new THREE.PointLight(0x7dd3fc, 16, 24, 1.4);
-    bunkerLight.position.set(bx, 4.1, bz);
-    g.add(warTable, holoScreen, bunkerLight);
-    interiorLights.push(bunkerLight);
+    g.add(warTable, holoScreen);
+    registerLightAnchor(bx, 4.1, bz, 0x7dd3fc, 16, 24);
     colliders.push({ minX: bx - 3.2, maxX: bx + 3.2, minY: 0, maxY: 1.4, minZ: bz - 1.7, maxZ: bz + 1.7, tag: 'prop' });
     buildings.push({ x: bx, z: bz, w: bw, d: bd, h: bh, category: 'industrial' });
 
@@ -2061,10 +2627,8 @@ export function createCityWorld(
     }
     const counter = new THREE.Mesh(new THREE.BoxGeometry(10, 1.0, 1.4), dinerRed);
     counter.position.set(dx, 0.7, dz - 4.5);
-    const dLight = new THREE.PointLight(0xfde68a, 14, 22, 1.4);
-    dLight.position.set(dx, 3.6, dz);
-    g.add(counter, dLight);
-    interiorLights.push(dLight);
+    g.add(counter);
+    registerLightAnchor(dx, 3.6, dz, 0xfde68a, 14, 22);
     buildings.push({ x: dx, z: dz, w: dw, d: dd, h: dh, category: 'mall' });
 
     // Countryside Red Barns & Steel Grain Silos
@@ -2436,7 +3000,7 @@ export function createCityWorld(
   let propId = 1;
   for (const [cx, cz] of crateSpots) {
     const group = new THREE.Group();
-    const box = new THREE.Mesh(crateGeo, crateMat.clone());
+    const box = new THREE.Mesh(crateGeo, crateMat);
     box.castShadow = !isSoftwareGl;
     const bandTop = new THREE.Mesh(crateTrimGeo, crateTrimMat);
     bandTop.position.y = 0.35;
@@ -2493,7 +3057,7 @@ export function createCityWorld(
   ];
   for (const [bx, bz] of barrelSpots) {
     const bGroup = new THREE.Group();
-    const drum = new THREE.Mesh(barrelBodyGeo, barrelRedMat.clone());
+    const drum = new THREE.Mesh(barrelBodyGeo, barrelRedMat);
     drum.castShadow = !isSoftwareGl;
     const band = new THREE.Mesh(barrelBandGeo, barrelBandMat);
     band.position.y = 0.12;
@@ -2530,9 +3094,9 @@ export function createCityWorld(
   ];
   for (const [cx, cz] of coneSpots) {
     const group = new THREE.Group();
-    const base = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.06, 0.46), coneOrangeMat.clone());
+    const base = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.06, 0.46), coneOrangeMat);
     base.position.y = -0.28;
-    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.19, 0.62, 12), coneOrangeMat.clone());
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.19, 0.62, 12), coneOrangeMat);
     body.position.y = 0.02;
     const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.145, 0.15, 12), coneWhiteMat);
     collar.position.y = 0.08;
@@ -2659,7 +3223,6 @@ export function createCityWorld(
   const spatialGrid = new SpatialColliderIndex(colliders);
 
   // 15. Sector Streaming + Interior Light Culling + THREE.LOD Distance Updater
-  const _lightWorld = new THREE.Vector3();
   const updateStreaming = (camera: THREE.Camera, focusPos: THREE.Vector3, streamRadius = 560) => {
     const paddedR = streamRadius + SECTOR_SIZE * 0.72;
     const streamRadiusSq = paddedR * paddedR;
@@ -2668,16 +3231,54 @@ export function createCityWorld(
       const dz = sec.cz - focusPos.z;
       sec.group.visible = dx * dx + dz * dz <= streamRadiusSq;
     });
-    const lightRadiusSq = Math.min(115, streamRadius * 0.35) ** 2;
-    for (let i = 0; i < interiorLights.length; i++) {
-      const light = interiorLights[i];
-      light.getWorldPosition(_lightWorld);
-      const dx = _lightWorld.x - focusPos.x;
-      const dz = _lightWorld.z - focusPos.z;
-      light.visible = dx * dx + dz * dz <= lightRadiusSq;
+
+    // Activate only the single nearest interior LightAnchor within 28m
+    let bestIdx = -1;
+    let bestDistSq = 28 * 28;
+    for (let i = 0; i < lightAnchors.length; i++) {
+      const a = lightAnchors[i];
+      const dx = a.x - focusPos.x;
+      const dy = a.y - focusPos.y;
+      const dz = a.z - focusPos.z;
+      const dSq = dx * dx + dy * dy + dz * dz;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        bestIdx = i;
+      }
     }
+    if (bestIdx >= 0) {
+      const a = lightAnchors[bestIdx];
+      pooledInteriorLight.visible = true;
+      pooledInteriorLight.position.set(a.x, a.y, a.z);
+      pooledInteriorLight.color.setHex(a.color);
+      pooledInteriorLight.intensity = a.intensity;
+      pooledInteriorLight.distance = a.distance;
+    } else {
+      pooledInteriorLight.visible = false;
+    }
+
     for (let i = 0; i < lodNodes.length; i++) {
       lodNodes[i].update(camera);
+    }
+  };
+
+  const updateDoors = (dt: number, playerPos: THREE.Vector3) => {
+    const damp = 1 - Math.exp(-9 * dt);
+    for (let i = 0; i < doors.length; i++) {
+      const door = doors[i];
+      const dx = door.triggerX - playerPos.x;
+      const dy = door.triggerY - (playerPos.y + 1.0);
+      const dz = door.triggerZ - playerPos.z;
+      const shouldOpen = dx * dx + dz * dz < 4.5 * 4.5 && Math.abs(dy) < 3.2;
+      door.openAmount = THREE.MathUtils.lerp(door.openAmount, shouldOpen ? 1 : 0, damp);
+      for (let p = 0; p < door.panels.length; p++) {
+        const panel = door.panels[p];
+        panel.mesh.position.x = THREE.MathUtils.lerp(panel.closedX, panel.openX, door.openAmount);
+        panel.mesh.position.z = THREE.MathUtils.lerp(panel.closedZ, panel.openZ, door.openAmount);
+        if (panel.openRotY !== undefined && panel.closedRotY !== undefined) {
+          panel.mesh.rotation.y = THREE.MathUtils.lerp(panel.closedRotY, panel.openRotY, door.openAmount);
+        }
+      }
     }
   };
 
@@ -2695,7 +3296,10 @@ export function createCityWorld(
     dynamicProps,
     pickups,
     buildings,
+    doors,
+    interactables,
     asphaltMat,
+    asphaltUniforms,
     oceanUniforms,
     windowEmissiveMaterials,
     neonMaterials,
@@ -2708,6 +3312,7 @@ export function createCityWorld(
     getInteriorAt,
     getSurfaceAt,
     updateStreaming,
+    updateDoors,
     setOuterShadowsEnabled,
   };
 }

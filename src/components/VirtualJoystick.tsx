@@ -238,6 +238,12 @@ export function VirtualJoystick({
     inputRef.current.sprint = next || knob.sprintLock;
   };
 
+  const toggleCrouch = (e: React.PointerEvent) => {
+    e.stopPropagation();
+    onUnlockAudio();
+    inputRef.current.crouchTogglePressed = true;
+  };
+
   const isAircraft =
     inVehicle && (vehicleKind === 'helicopter' || vehicleKind === 'airplane');
   const promptKind = inVehicle ? vehicleKind : nearbyVehicleKind;
@@ -257,7 +263,9 @@ export function VirtualJoystick({
       ? 'Fly'
       : promptKind === 'motorcycle'
         ? 'Ride'
-        : 'Drive';
+        : promptKind === 'boat'
+          ? 'Boat'
+          : 'Drive';
 
   return (
     <>
@@ -438,19 +446,35 @@ export function VirtualJoystick({
           ) : (
             <>
               {!inVehicle && (
-                <button
-                  type="button"
-                  onPointerDown={toggleSprint}
-                  className={`flex h-12 w-12 flex-col items-center justify-center rounded-full border shadow-lg active:scale-95 transition-transform ${
-                    sprintToggle
-                      ? 'border-amber-300 bg-amber-500 text-zinc-950'
-                      : 'border-white/25 bg-zinc-900/90 text-zinc-100'
-                  }`}
-                  aria-label="Toggle Sprint"
-                >
-                  <Zap className="h-4 w-4" />
-                  <span className="text-[10px] font-semibold leading-none mt-0.5">Run</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onPointerDown={toggleCrouch}
+                    className={`flex h-12 w-12 flex-col items-center justify-center rounded-full border shadow-lg active:scale-95 transition-transform ${
+                      weapon.isCrouching
+                        ? 'border-amber-300 bg-amber-500 text-zinc-950'
+                        : 'border-white/25 bg-zinc-900/90 text-zinc-100'
+                    }`}
+                    aria-label="Toggle Crouch"
+                  >
+                    <ArrowDown className="h-4 w-4" />
+                    <span className="text-[10px] font-semibold leading-none mt-0.5">Crouch</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onPointerDown={toggleSprint}
+                    className={`flex h-12 w-12 flex-col items-center justify-center rounded-full border shadow-lg active:scale-95 transition-transform ${
+                      sprintToggle
+                        ? 'border-amber-300 bg-amber-500 text-zinc-950'
+                        : 'border-white/25 bg-zinc-900/90 text-zinc-100'
+                    }`}
+                    aria-label="Toggle Sprint"
+                  >
+                    <Zap className="h-4 w-4" />
+                    <span className="text-[10px] font-semibold leading-none mt-0.5">Run</span>
+                  </button>
+                </>
               )}
 
               <button

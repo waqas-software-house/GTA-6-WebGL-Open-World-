@@ -24,6 +24,9 @@ const INITIAL_HUD: HudSnapshot = {
   nearbyVehicleKind: null,
   district: 'Downtown Vice',
   interiorName: null,
+  interactPrompt: null,
+  ownedProperties: [],
+  outfitIndex: 0,
   comboCount: 0,
   actionLabel: '',
   playerX: 0,
@@ -41,8 +44,13 @@ const INITIAL_HUD: HudSnapshot = {
     isReloading: false,
     reloadProgress: 0,
     isAiming: false,
+    isCrouching: false,
     isSniperScoped: false,
     crosshairSpread: 0,
+    reticleX: 0.5,
+    reticleY: 0.5,
+    pointerLocked: false,
+    targetStatus: 'none',
     slots: createInitialWeaponSlots(),
   },
   hitMarkerTimer: 0,
@@ -56,7 +64,7 @@ const INITIAL_HUD: HudSnapshot = {
   muted: false,
   fps: 60,
   graphicsMode: 'auto',
-  effectiveQuality: 'high',
+  effectiveQuality: 'medium',
 };
 
 export default function App() {
@@ -84,12 +92,17 @@ export default function App() {
     reloadPressed: false,
     weaponSlotPressed: 0,
     nextWeaponPressed: false,
+    crouchHeld: false,
+    crouchTogglePressed: false,
     joyX: 0,
     joyY: 0,
     joyActive: false,
     lookDeltaX: 0,
     lookDeltaY: 0,
     zoomDelta: 0,
+    aimNdcX: 0,
+    aimNdcY: 0,
+    pointerLocked: false,
   });
 
   const [mode, setMode] = useState<GameMode>('menu');
@@ -140,10 +153,20 @@ export default function App() {
       e.preventDefault();
       inputRef.current.zoomDelta += e.deltaY;
     };
+    const onPointerLockChange = () => {
+      const locked = Boolean(document.pointerLockElement);
+      inputRef.current.pointerLocked = locked;
+      if (locked) {
+        inputRef.current.aimNdcX = 0;
+        inputRef.current.aimNdcY = 0;
+      }
+    };
     container.addEventListener('wheel', onWheel, { passive: false });
+    document.addEventListener('pointerlockchange', onPointerLockChange);
 
     return () => {
       container.removeEventListener('wheel', onWheel);
+      document.removeEventListener('pointerlockchange', onPointerLockChange);
       engine.dispose();
       engineRef.current = null;
       soundEngine.dispose();
@@ -154,6 +177,13 @@ export default function App() {
     modeRef.current = next;
     setMode(next);
     engineRef.current?.setMode(next);
+    if (next !== 'playing' && document.pointerLockElement) {
+      try {
+        document.exitPointerLock?.();
+      } catch {
+        // Ignore pointer lock exit failure
+      }
+    }
   }, []);
 
   const handleStartGame = useCallback(() => {
@@ -205,6 +235,21 @@ export default function App() {
     engineRef.current?.setGraphicsQuality(quality);
   }, []);
 
+  const handleTogglePointerLock = useCallback(() => {
+    const container = mountRef.current;
+    if (!container) return;
+    try {
+      if (document.pointerLockElement) {
+        document.exitPointerLock?.();
+      } else {
+        const res = container.requestPointerLock?.() as unknown as Promise<void> | undefined;
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      }
+    } catch {
+      // Ignore pointer lock restrictions in sandboxed iframes
+    }
+  }, []);
+
   // Global keyboard bindings
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -249,9 +294,15 @@ export default function App() {
           if (!e.repeat) inp.jumpPressed = true;
           break;
         case 'KeyC':
+          inp.descend = true;
+          if (!e.repeat) inp.dodgePressed = true;
+          break;
         case 'ControlLeft':
           inp.descend = true;
-          if (!e.repeat && e.code === 'KeyC') inp.dodgePressed = true;
+          inp.crouchHeld = true;
+          break;
+        case 'KeyX':
+          if (!e.repeat) inp.crouchTogglePressed = true;
           break;
         case 'KeyF':
           inp.fireHeld = true;
@@ -300,6 +351,9 @@ export default function App() {
         case 'KeyV':
           if (!e.repeat) engineRef.current?.cycleCameraZoom();
           break;
+        case 'KeyL':
+          if (!e.repeat) handleTogglePointerLock();
+          break;
         case 'BracketLeft':
           inp.zoomDelta -= 140;
           break;
@@ -336,8 +390,11 @@ export default function App() {
           inp.ascend = false;
           break;
         case 'KeyC':
+          inp.descend = false;
+          break;
         case 'ControlLeft':
           inp.descend = false;
+          inp.crouchHeld = false;
           break;
         case 'KeyF':
           inp.fireHeld = false;
@@ -360,6 +417,7 @@ export default function App() {
       inp.blockHeld = false;
       inp.fireHeld = false;
       inp.aimHeld = false;
+      inp.crouchHeld = false;
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -370,9 +428,17 @@ export default function App() {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [updateMode]);
+  }, [updateMode, handleTogglePointerLock]);
 
-  // Canvas pointer look, ADS aiming, pinch zoom & click-to-attack handlers
+  // Canvas pointer look, independent mouse aiming, ADS aiming, pinch zoom & attack handlers
+  const updateAimNdcFromClient = (el: HTMLDivElement, clientX: number, clientY: number) => {
+    if (inputRef.current.pointerLocked) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    inputRef.current.aimNdcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+    inputRef.current.aimNdcY = -(((clientY - rect.top) / rect.height) * 2 - 1);
+  };
+
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (modeRef.current !== 'playing') return;
     soundEngine.init();
@@ -383,13 +449,20 @@ export default function App() {
         lastPinchDistRef.current = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       }
     } else {
+      updateAimNdcFromClient(e.currentTarget, e.clientX, e.clientY);
       if (e.button === 2) {
         inputRef.current.aimHeld = true;
-      } else if (e.button === 0 && inputRef.current.aimHeld) {
-        // Left click while aiming fires immediately without cancelling RMB look drag
-        inputRef.current.fireHeld = true;
-        inputRef.current.punchPressed = true;
-        return;
+      } else if (e.button === 0) {
+        if (!hud.inVehicle && hud.weapon.isFirearm) {
+          inputRef.current.fireHeld = true;
+          inputRef.current.punchPressed = true;
+          return;
+        }
+        if (inputRef.current.aimHeld) {
+          inputRef.current.fireHeld = true;
+          inputRef.current.punchPressed = true;
+          return;
+        }
       }
     }
 
@@ -406,6 +479,14 @@ export default function App() {
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (inputRef.current.pointerLocked && e.pointerType === 'mouse' && modeRef.current === 'playing') {
+      if (Math.abs(e.movementX) < 140 && Math.abs(e.movementY) < 140) {
+        inputRef.current.lookDeltaX += e.movementX;
+        inputRef.current.lookDeltaY += e.movementY;
+      }
+      return;
+    }
+
     if (e.pointerType === 'touch' && activeTouchesRef.current.has(e.pointerId)) {
       activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (activeTouchesRef.current.size === 2) {
@@ -421,7 +502,10 @@ export default function App() {
         }
         return;
       }
+    } else if (e.pointerType !== 'touch') {
+      updateAimNdcFromClient(e.currentTarget, e.clientX, e.clientY);
     }
+
     const lp = lookPointerRef.current;
     if (lp.id !== e.pointerId) return;
     const dx = e.clientX - lp.lastX;
@@ -485,7 +569,9 @@ export default function App() {
         onPointerUp={handleCanvasPointerUp}
         onPointerCancel={handleCanvasPointerUp}
         onContextMenu={(e) => e.preventDefault()}
-        className="absolute inset-0 h-full w-full cursor-crosshair touch-none"
+        className={`absolute inset-0 h-full w-full touch-none ${
+          mode === 'playing' && !hud.inVehicle && hud.weapon.isFirearm ? 'cursor-none' : 'cursor-crosshair'
+        }`}
       />
 
       {/* WebGL Context Loss Guard */}
@@ -520,6 +606,7 @@ export default function App() {
             onSelectWeaponSlot={handleSelectWeaponSlot}
             onReload={handleReload}
             onSetGraphicsQuality={handleSetGraphicsQuality}
+            onTogglePointerLock={handleTogglePointerLock}
             onPause={() => updateMode('paused')}
           />
 
@@ -571,7 +658,7 @@ export default function App() {
                 <span className="font-semibold text-white">Drive / Fly:</span> E Enter · Space Lift
               </div>
               <div>
-                <span className="font-semibold text-white">Dodge / Mission:</span> C Roll · M Cycle
+                <span className="font-semibold text-white">Dodge / Crouch:</span> C Roll · X/Ctrl Crouch
               </div>
             </div>
 
